@@ -1,0 +1,7 @@
+node_modules/
+*.tgz
+.scratch/
+.DS_Store
+Thumbs.db
+*.tmp
+*.tmp.*

@@ -1,0 +1,9 @@
+- insert:
+    - id: context-monitor
+      name: "dsh-context-kit/context-monitor"
+    - id: session-handoff
+      name: "dsh-context-kit/handoff"
+    - id: go-guard
+      name: "dsh-context-kit/go-guard"
+      config:
+        mode: balanced
