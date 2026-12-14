@@ -76,7 +76,7 @@ test("respects reject decision, aborted signal, empty messages, and first-turn z
     apply(ctx, { stateDir });
 
     const session = makeSession("sess-empty", [
-      { type: "user/message", time: 1000, data: { content: [{ type: "text", text: "你好" }] } }
+      { type: "user/message", time: 1000, data: { content: [{ type: "text", text: "你好" }], source: { kind: "user" } } }
     ]);
 
     const rejected = await ctx.runPreStep(
@@ -157,7 +157,7 @@ test("computes non-overlapping contextTokens, cacheHitRate, and TTFT across stre
     const ctx = createMockContext({ pressureTokens: 25000, contextWindow: 128000 });
 
     const events = [
-      { type: "user/message", time: 1000, data: { content: [{ type: "text", text: "q1" }] } },
+      { type: "user/message", time: 1000, data: { content: [{ type: "text", text: "q1" }], source: { kind: "user" } } },
       { type: "step/start", time: 10000, data: { turn: 0, step: 1 } },
       {
         type: "assistant/attempt",
@@ -174,7 +174,7 @@ test("computes non-overlapping contextTokens, cacheHitRate, and TTFT across stre
           // No direct usage -> resolved via lastAssistantStreamChunk
         }
       },
-      { type: "user/message", time: 14000, data: { content: [{ type: "text", text: "q2" }] } }
+      { type: "user/message", time: 14000, data: { content: [{ type: "text", text: "q2" }], source: { kind: "user" } } }
     ];
     const session = makeSession("sess/tel:1", events);
 
@@ -248,7 +248,7 @@ test("separates official compact-checkpoint from dsh-live-compact spine-checkpoi
         time: 2000,
         data: { usage: { inputTokens: 2000, cacheReadTokens: 28000, cacheWriteTokens: 2000 } }
       },
-      { type: "user/message", time: 3000, data: { content: [{ type: "text", text: "continue" }] } }
+      { type: "user/message", time: 3000, data: { content: [{ type: "text", text: "continue" }], source: { kind: "user" } } }
     ]);
 
     const res1 = await ctx.runPreStep(
@@ -292,7 +292,7 @@ test("cold-cache anti-false-alarm vs genuine cold-cache warning on new turn", as
 
     // Case A: Assistant JUST replied in current turn, followed only by tool/result (no human turn gap) -> NO cold warning
     const toolLoopSession = makeSession("sess-cold-a", [
-      { type: "user/message", time: 500, data: { content: [{ type: "text", text: "run slow tool" }] } },
+      { type: "user/message", time: 500, data: { content: [{ type: "text", text: "run slow tool" }], source: { kind: "user" } } },
       {
         type: "assistant/message",
         time: 1000,
@@ -315,7 +315,7 @@ test("cold-cache anti-false-alarm vs genuine cold-cache warning on new turn", as
         time: fakeNow + 60000,
         data: { usage: { inputTokens: 5000, cacheReadTokens: 50000, cacheWriteTokens: 5000 } }
       },
-      { type: "user/message", time: fakeNow + 61000, data: { content: [{ type: "text", text: "next" }] } }
+      { type: "user/message", time: fakeNow + 61000, data: { content: [{ type: "text", text: "next" }], source: { kind: "user" } } }
     ]);
     const resB = await ctx.runPreStep(
       { agent: { session: futureSkewSession }, messages: [{ role: "user" }], step: 1, turn: 1 },
@@ -330,7 +330,7 @@ test("cold-cache anti-false-alarm vs genuine cold-cache warning on new turn", as
         time: 1000,
         data: { usage: { inputTokens: 5000, cacheReadTokens: 50000, cacheWriteTokens: 5000 } }
       },
-      { type: "user/message", time: fakeNow - 100, data: { content: [{ type: "text", text: "I am back" }] } }
+      { type: "user/message", time: fakeNow - 100, data: { content: [{ type: "text", text: "I am back" }], source: { kind: "user" } } }
     ]);
     const resC = await ctx.runPreStep(
       { agent: { session: coldSession }, messages: [{ role: "user" }], step: 1, turn: 1 },
@@ -345,7 +345,7 @@ test("cold-cache anti-false-alarm vs genuine cold-cache warning on new turn", as
         time: 1000,
         data: { usage: { inputTokens: 2000, cacheReadTokens: 8000, cacheWriteTokens: 0 } }
       },
-      { type: "user/message", time: fakeNow - 100, data: { content: [{ type: "text", text: "small" }] } }
+      { type: "user/message", time: fakeNow - 100, data: { content: [{ type: "text", text: "small" }], source: { kind: "user" } } }
     ]);
     const resD = await ctx.runPreStep(
       { agent: { session: smallSession }, messages: [{ role: "user" }], step: 1, turn: 1 },
@@ -545,6 +545,246 @@ test("formats unknown contextWindow cleanly, triggers on highTokens >= 100k, and
     );
     assert.equal(resUntimed.messages.length, 2);
     assert.doesNotMatch(resUntimed.messages[1].content[0].text, /首字响应/);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("resolves TTFT from non-surface step/start + compact reasoning-chunks and ignores non-human system messages for cold cache", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "dsh-cm-real-"));
+  try {
+    let fakeNow = 1000 + 10 * 60 * 1000;
+    const ctx = createMockContext({ pressureTokens: 60000, contextWindow: 128000 });
+    apply(ctx, { stateDir, now: () => fakeNow });
+
+    // step/start is at seq 1 (NOT in surface.nodes!), assistant/message is at seq 3 (in surface.nodes)
+    const fullLog = [
+      { seq: 0, type: "turn/start", time: 900, data: { turn: 1 } },
+      { seq: 1, type: "step/start", time: 1000, data: { turn: 1, step: 1 } },
+      {
+        seq: 2,
+        type: "user/message",
+        time: 1005,
+        data: { content: [{ type: "text", text: "q1" }], source: { kind: "user" } }
+      },
+      {
+        seq: 3,
+        type: "assistant/message",
+        time: 3200,
+        data: {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 5000, cacheReadTokens: 50000, cacheWriteTokens: 5000 },
+          stream: [
+            { type: "chunk", time: 1800, chunk: { type: "block-start", index: 0, blockType: "reasoning" } },
+            { type: "reasoning-chunks", time0: 2100, index: 0, dt: [10], texts: ["Thinking"] }
+          ]
+        }
+      },
+      // Non-human injections after assistant reply must NOT trigger cold-cache warning
+      {
+        seq: 4,
+        type: "user/message",
+        time: fakeNow - 50,
+        data: { content: [{ type: "text", text: "time snapshot" }], source: { kind: "time-context", form: "snapshot" } }
+      },
+      {
+        seq: 5,
+        type: "user/message",
+        time: fakeNow - 20,
+        data: { content: [{ type: "text", text: "AGENTS" }], source: { kind: "agent-instructions", form: "instructions" } }
+      }
+    ];
+
+    const session = {
+      id: "sess-real-ttft",
+      header: { origin: "user" },
+      surface: { nodes: [2, 3, 4, 5] },
+      eventAt(seq) {
+        return fullLog[seq];
+      }
+    };
+
+    const out = await ctx.runPreStep(
+      { agent: { session }, messages: [{ role: "user" }], step: 2, turn: 1 },
+      { kind: "allow", messages: [{ role: "user" }] }
+    );
+    assert.equal(out.messages.length, 2);
+    const text = out.messages[1].content[0].text;
+    assert.match(text, /首字响应 1\.1s/);
+    assert.doesNotMatch(text, /转冷/);
+
+    // Backward scan MUST stop at turn/start even when stepKey is null (unkeyed step/turn)
+    const crossTurnLog = [
+      { seq: 0, type: "step/start", time: 1000, data: {} },
+      { seq: 1, type: "turn/start", time: 5000, data: {} },
+      {
+        seq: 2,
+        type: "assistant/message",
+        time: 9000,
+        data: {
+          usage: { inputTokens: 1000, cacheReadTokens: 9000, cacheWriteTokens: 0 },
+          stream: [{ type: "text-chunks", time0: 8500, texts: ["hi"] }]
+        }
+      }
+    ];
+    const crossTurnSession = {
+      id: "sess-cross-turn",
+      header: { origin: "user" },
+      surface: { nodes: [2] },
+      eventAt: (seq) => crossTurnLog[seq]
+    };
+    const crossTurnTel = createContextMonitor({ stateDir }).collectTelemetry(ctx, crossTurnSession);
+    assert.equal(crossTurnTel.ttftMs, null);
+
+    // Three-state fallback: untimed first token in attempt/primary must NOT fall back to a later stream's timestamp
+    const untimedAttemptLog = [
+      { seq: 0, type: "step/start", time: 1000, data: { turn: 1, step: 1 } },
+      {
+        seq: 1,
+        type: "assistant/attempt",
+        time: 2000,
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [{ type: "reasoning-chunks", texts: ["untimed"] }]
+        }
+      },
+      {
+        seq: 2,
+        type: "assistant/message",
+        time: 4000,
+        data: {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 1000, cacheReadTokens: 9000, cacheWriteTokens: 0 },
+          stream: [{ type: "text-chunks", time0: 3500, texts: ["late"] }]
+        }
+      }
+    ];
+    const untimedAttemptSession = {
+      id: "sess-untimed-attempt",
+      header: { origin: "user" },
+      surface: { nodes: [2] },
+      eventAt: (seq) => untimedAttemptLog[seq]
+    };
+    const untimedAttemptTel = createContextMonitor({ stateDir }).collectTelemetry(ctx, untimedAttemptSession);
+    assert.equal(untimedAttemptTel.ttftMs, null);
+
+    // Retry scenario: attempt 1 empty (no token), attempt 2 succeeded with token, so earliest valid attempt wins
+    const retryLog = [
+      { seq: 0, type: "step/start", time: 1000, data: { turn: 1, step: 1 } },
+      {
+        seq: 1,
+        type: "assistant/attempt",
+        time: 1500,
+        data: { turn: 1, step: 1, stream: [] }
+      },
+      {
+        seq: 2,
+        type: "assistant/attempt",
+        time: 2000,
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [{ type: "reasoning-chunks", time0: 2300, texts: ["retry-1"] }]
+        }
+      },
+      {
+        seq: 3,
+        type: "assistant/attempt",
+        time: 3000,
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [{ type: "reasoning-chunks", time0: 3600, texts: ["retry-2"] }]
+        }
+      },
+      {
+        seq: 4,
+        type: "assistant/message",
+        time: 4000,
+        data: {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 1000, cacheReadTokens: 9000, cacheWriteTokens: 0 },
+          stream: [{ type: "text-chunks", time0: 3900, texts: ["final"] }]
+        }
+      }
+    ];
+    const retrySession = {
+      id: "sess-retry-ttft",
+      header: { origin: "user" },
+      surface: { nodes: [4] },
+      eventAt: (seq) => retryLog[seq]
+    };
+    const retryTel = createContextMonitor({ stateDir }).collectTelemetry(ctx, retrySession);
+    assert.equal(retryTel.ttftMs, 1300);
+
+    // Official assistantStreamFirstTokenTime branch must also preserve three-state untimed-token rule
+    const injectedMonitor = createContextMonitor({
+      stateDir,
+      assistantStreamFirstTokenTime: (stream) => stream?.[0]?.time0
+    });
+    const injectedUntimedTel = injectedMonitor.collectTelemetry(ctx, untimedAttemptSession);
+    assert.equal(injectedUntimedTel.ttftMs, null);
+
+    // Forward scan with two consecutive unkeyed steps must isolate unkeyedAttempts per step
+    const twoUnkeyedStepsSession = makeSession("sess-two-unkeyed", [
+      { type: "step/start", time: 1000, data: {} },
+      {
+        type: "assistant/attempt",
+        time: 1200,
+        data: { stream: [{ type: "reasoning-chunks", time0: 1500, texts: ["step1"] }] }
+      },
+      {
+        type: "assistant/message",
+        time: 2000,
+        data: { usage: { inputTokens: 1000, cacheReadTokens: 9000, cacheWriteTokens: 0 } }
+      },
+      { type: "step/start", time: 5000, data: {} },
+      {
+        type: "assistant/attempt",
+        time: 5200,
+        data: { stream: [{ type: "reasoning-chunks", time0: 5500, texts: ["step2"] }] }
+      },
+      {
+        type: "assistant/message",
+        time: 6000,
+        data: { usage: { inputTokens: 1000, cacheReadTokens: 9000, cacheWriteTokens: 0 } }
+      }
+    ]);
+    const twoUnkeyedTel = createContextMonitor({ stateDir }).collectTelemetry(ctx, twoUnkeyedStepsSession);
+    assert.equal(twoUnkeyedTel.ttftMs, 500);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("collectTelemetry and pre-step hook tolerate strict Cordis Proxy missing tokenMeter/agents", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "dsh-cm-strict-"));
+  try {
+    const base = createMockContext();
+    const allowed = new Set(["get", "on", "runPreStep"]);
+    const strictCtx = new Proxy(base, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && !allowed.has(prop)) {
+          throw new Error(`cannot get property "${prop}" without inject`);
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    apply(strictCtx, { stateDir });
+    const session = makeSession("sess-cm-strict", [
+      { type: "user/message", time: 1000, data: { content: [{ type: "text", text: "你好" }], source: { kind: "user" } } },
+      {
+        type: "assistant/message",
+        time: 2000,
+        data: { usage: { inputTokens: 1000, cacheReadTokens: 4000, cacheWriteTokens: 0 } }
+      }
+    ]);
+    const res = await strictCtx.runPreStep({ agent: { session }, messages: [{ role: "user" }], step: 1, turn: 1 });
+    assert.equal(res.messages.length, 2);
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }

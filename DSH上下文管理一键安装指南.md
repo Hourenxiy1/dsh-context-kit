@@ -88,11 +88,11 @@ if (Test-Path $GlobalAgentsPath) {
 
 - Release 下载地址：
   `https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.0.0/dsh-context-kit-1.0.0.tgz`
-- 预期 SHA-256 校验值：`TBD_IN_WAVE_5`
+- 预期 SHA-256 校验值：`fdf31485ae40379e0e833fd89a029465d3fdbf868f9f6b159119f085ced1171a`
 
 ```powershell
 $ReleaseUrl = "https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.0.0/dsh-context-kit-1.0.0.tgz"
-$ExpectedSha256 = "TBD_IN_WAVE_5"
+$ExpectedSha256 = "fdf31485ae40379e0e833fd89a029465d3fdbf868f9f6b159119f085ced1171a"
 $TgzPath = Join-Path $TarballDir "dsh-context-kit-1.0.0.tgz"
 
 try {

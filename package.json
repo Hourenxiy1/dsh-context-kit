@@ -20,8 +20,7 @@
     "scripts/verify-install.mjs",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE",
-    "DSH上下文管理一键安装指南.md"
+    "LICENSE"
   ],
   "keywords": [
     "dsh-plugin",
@@ -36,11 +35,13 @@
     "dsh": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1"
   },
   "peerDependencies": {
+    "@deepseek-ai/dsh-agent": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
     "@deepseek-ai/schemastery": ">=3.18.0 <4"
   },
   "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-agent": { "optional": true },
     "@deepseek-ai/dsh-llm": { "optional": true },
     "@deepseek-ai/dsh-tools": { "optional": true },
     "@deepseek-ai/schemastery": { "optional": true }

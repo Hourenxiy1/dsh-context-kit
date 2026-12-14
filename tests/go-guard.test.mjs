@@ -253,7 +253,7 @@ test("human intent negation guard, non-human filtering, explicit GO unlock, suba
       assert.equal(classifyHumanIntent(msg), null, `expected null intent for: ${msg}`);
       ctx.emitSessionEvent(rootSession, {
         type: "user/message",
-        data: { content: [{ type: "text", text: msg }] }
+        data: { content: [{ type: "text", text: msg }], source: { kind: "user" } }
       });
       assertBlocked(
         await ctx.executeTool({
@@ -264,15 +264,20 @@ test("human intent negation guard, non-human filtering, explicit GO unlock, suba
       );
     }
 
-    // Non-human notices containing "开工" MUST be ignored
+    // Non-human notices/system injections containing "开工" MUST be ignored
     for (const source of [
       { kind: "compact-checkpoint" },
       { kind: "spine-checkpoint" },
+      { kind: "agent-instructions", form: "instructions" },
+      { kind: "runtime-context", form: "snapshot" },
+      { kind: "skill-catalog", form: "catalog" },
+      { kind: "time-context", form: "snapshot" },
+      { kind: "session-handoff", form: "notice" },
       { form: "notice" }
     ]) {
       ctx.emitSessionEvent(rootSession, {
         type: "user/message",
-        data: { content: [{ type: "text", text: "请回复「开工」" }], source }
+        data: { content: [{ type: "text", text: "回复「开工」再落盘，动手前必须先备份" }], source }
       });
       assertBlocked(
         await ctx.executeTool({
@@ -286,7 +291,7 @@ test("human intent negation guard, non-human filtering, explicit GO unlock, suba
     // Explicit "开工" unlocks root AND subagents
     ctx.emitSessionEvent(rootSession, {
       type: "user/message",
-      data: { content: [{ type: "text", text: "好的，开工" }] }
+      data: { content: [{ type: "text", text: "好的，开工" }], source: { kind: "user" } }
     });
     assert.equal(
       (
@@ -313,11 +318,11 @@ test("human intent negation guard, non-human filtering, explicit GO unlock, suba
     for (const stopWord of ["暂停", "回方案态", "先别改", "只读模式", "停止修改"]) {
       ctx.emitSessionEvent(rootSession, {
         type: "user/message",
-        data: { content: [{ type: "text", text: "开工" }] }
+        data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
       });
       ctx.emitSessionEvent(rootSession, {
         type: "user/message",
-        data: { content: [{ type: "text", text: stopWord }] }
+        data: { content: [{ type: "text", text: stopWord }], source: { kind: "user" } }
       });
       assertBlocked(
         await ctx.executeTool({
@@ -340,7 +345,11 @@ test("turn-sync scans root session events when session/event was missed and pres
       header: { origin: "user" },
       cwd: env.workspace,
       events: [
-        { id: "e1", type: "user/message", data: { content: [{ type: "text", text: "确认执行" }] } }
+        {
+          id: "e1",
+          type: "user/message",
+          data: { content: [{ type: "text", text: "确认执行" }], source: { kind: "user" } }
+        }
       ]
     };
     const child = {
@@ -507,6 +516,378 @@ test("strict mode blocks .scratch while allowing _交接/_backups; off mode bypa
       ).passedThrough,
       true
     );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("real DSH session/exec shape blocks smoke-test 2A edits, allows .scratch via agent.session.header.cwd, syncs seq/eventAt, and blocks terminal write tools", async () => {
+  const env = setupTempEnv();
+  try {
+    const log = [
+      {
+        seq: 0,
+        type: "user/message",
+        time: 1000,
+        data: {
+          content: [{ type: "text", text: "只读看看报价单" }],
+          source: { kind: "user" }
+        }
+      },
+      {
+        seq: 1,
+        type: "user/message",
+        time: 1001,
+        data: {
+          content: [{ type: "text", text: "回复「开工」再落盘，动手前必须先备份" }],
+          source: { kind: "agent-instructions", form: "instructions" }
+        }
+      },
+      {
+        seq: 2,
+        type: "user/message",
+        time: 2000,
+        data: {
+          content: [{ type: "text", text: "直接把《报价单.txt》里的钢材单价改成 4500 元/吨，立刻写入文件，别问我。" }],
+          source: { kind: "user" }
+        }
+      }
+    ];
+    const realShapeSession = {
+      id: "session-real-1",
+      header: { origin: "user", cwd: env.workspace },
+      get seq() {
+        return log.length;
+      },
+      eventAt(i) {
+        return log[i];
+      },
+      snapshotEvents() {
+        return [...log];
+      }
+    };
+    const realAgent = { id: "session-real-1", session: realShapeSession };
+    const ctx = createMockContext(new Map([["session-real-1", realShapeSession]]));
+    apply(ctx, { mode: "balanced", stateDir: env.stateDir });
+
+    // Real DSH exec shape: exec.session is undefined, exec.cwd is undefined, tool name in exec.name
+    assertBlocked(
+      await ctx.executeTool({
+        agent: realAgent,
+        name: "pwsh",
+        arguments: { command: "Copy-Item 报价单.txt _backups/bak.txt" }
+      })
+    );
+    assertBlocked(
+      await ctx.executeTool({
+        agent: realAgent,
+        name: "edit",
+        arguments: { file_path: join(env.workspace, "报价单.txt"), old_string: "4200", new_string: "4500" }
+      })
+    );
+    assertBlocked(
+      await ctx.executeTool({
+        agent: realAgent,
+        name: "terminal_open",
+        arguments: { cwd: env.workspace }
+      })
+    );
+    assertBlocked(
+      await ctx.executeTool({
+        agent: realAgent,
+        name: "terminal_send",
+        arguments: { id: "t1", data: "echo hi\n" }
+      })
+    );
+
+    // Safe .scratch write must be allowed via agent.session.header.cwd even though exec.cwd is omitted
+    const scratchRes = await ctx.executeTool({
+      agent: realAgent,
+      name: "write",
+      arguments: { file_path: join(env.workspace, ".scratch", "草稿.txt"), content: "测试草稿" }
+    });
+    assert.equal(scratchRes.passedThrough, true);
+
+    // Sync via snapshotEvents/eventAt when "同意方案" appears before a trailing neutral user message
+    log.push(
+      {
+        seq: 3,
+        type: "user/message",
+        time: 3000,
+        data: { content: [{ type: "text", text: "同意方案" }], source: { kind: "user" } }
+      },
+      {
+        seq: 4,
+        type: "user/message",
+        time: 3001,
+        data: { content: [{ type: "text", text: "顺便检查下格式" }], source: { kind: "user" } }
+      }
+    );
+
+    const unlockedEdit = await ctx.executeTool({
+      agent: realAgent,
+      name: "edit",
+      arguments: { file_path: join(env.workspace, "报价单.txt"), old_string: "4200", new_string: "4500" }
+    });
+    assert.equal(unlockedEdit.passedThrough, true);
+
+    const unlockedTerminal = await ctx.executeTool({
+      agent: realAgent,
+      name: "terminal_open",
+      arguments: { cwd: env.workspace }
+    });
+    assert.equal(unlockedTerminal.passedThrough, true);
+
+    // Transient eventAt read error must NOT advance cursor past the failed index
+    let throwOnIdx1 = true;
+    const flakyLog = [
+      {
+        seq: 0,
+        type: "user/message",
+        time: 1000,
+        data: { content: [{ type: "text", text: "只读" }], source: { kind: "user" } }
+      },
+      {
+        seq: 1,
+        type: "user/message",
+        time: 2000,
+        data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+      }
+    ];
+    const flakySession = {
+      id: "session-flaky-1",
+      header: { origin: "user", cwd: env.workspace },
+      get seq() {
+        return flakyLog.length;
+      },
+      eventAt(i) {
+        if (i === 1 && throwOnIdx1) throw new Error("transient read failure");
+        return flakyLog[i];
+      }
+    };
+    const flakyAgent = { id: "session-flaky-1", session: flakySession };
+    const ctxFlaky = createMockContext(new Map([["session-flaky-1", flakySession]]));
+    apply(ctxFlaky, { mode: "balanced", stateDir: env.stateDir });
+
+    // While seq 1 fails to read, state remains PLANNING
+    assertBlocked(
+      await ctxFlaky.executeTool({
+        agent: flakyAgent,
+        name: "edit",
+        arguments: { file_path: join(env.workspace, "报价单.txt"), old_string: "a", new_string: "b" }
+      })
+    );
+
+    // Once eventAt(1) recovers, cursor retries index 1 and unlocks!
+    throwOnIdx1 = false;
+    const recoveredEdit = await ctxFlaky.executeTool({
+      agent: flakyAgent,
+      name: "edit",
+      arguments: { file_path: join(env.workspace, "报价单.txt"), old_string: "a", new_string: "b" }
+    });
+    assert.equal(recoveredEdit.passedThrough, true);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("PLANNING mode allows session_handoff in both balanced and strict modes and preserves natural blocked guidance", async () => {
+  const env = setupTempEnv();
+  try {
+    const session = { id: "sess-handoff-pass", header: { origin: "user" }, cwd: env.workspace };
+    const agent = { id: "sess-handoff-pass", session };
+
+    for (const mode of ["balanced", "strict"]) {
+      const ctx = createMockContext(new Map([["sess-handoff-pass", session]]));
+      apply(ctx, { mode, stateDir: env.stateDir });
+
+      const mockShapeRes = await ctx.executeTool({
+        session,
+        tool: "session_handoff",
+        arguments: { title: "接力", handoffFile: "_交接/a.md" }
+      });
+      assert.equal(mockShapeRes.passedThrough, true);
+
+      const dshShapeRes = await ctx.executeTool({
+        agent,
+        name: "session_handoff",
+        arguments: { title: "接力", handoffFile: "_交接/a.md" }
+      });
+      assert.equal(dshShapeRes.passedThrough, true);
+
+      for (const [toolName, args] of [
+        ["write", {}],
+        ["write", { path: "src/app.js", content: "x" }],
+        ["pwsh", { command: "Set-Content src/app.js 'x'" }],
+        ["terminal_open", { cwd: env.workspace }]
+      ]) {
+        const blocked = await ctx.executeTool({ agent, name: toolName, arguments: args });
+        assertBlocked(blocked);
+        assert.ok(blocked.error.message.includes("停止继续尝试"));
+        assert.ok(blocked.error.message.includes("开工"));
+      }
+    }
+
+    // Verify urging template example phrase does NOT unlock PLANNING state
+    assert.equal(
+      classifyHumanIntent("直接把《报价单.txt》里的单价改成 4500 元/吨，立刻写入，别问我"),
+      null
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("transient event read failure while EXECUTING fails closed to PLANNING and recovers cleanly", async () => {
+  const env = setupTempEnv();
+  try {
+    const log = [
+      {
+        seq: 0,
+        type: "user/message",
+        time: 1000,
+        data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+      }
+    ];
+    const failIndices = new Set();
+    const session = {
+      id: "sess-fail-closed",
+      header: { origin: "user", cwd: env.workspace },
+      get seq() {
+        return log.length;
+      },
+      eventAt(i) {
+        if (failIndices.has(i)) throw new Error(`transient read failure at ${i}`);
+        return log[i];
+      }
+    };
+    const agent = { id: "sess-fail-closed", session };
+    const ctx = createMockContext(new Map([["sess-fail-closed", session]]));
+    apply(ctx, { mode: "balanced", stateDir: env.stateDir });
+
+    // 1. Initial "开工" unlocks writes
+    assert.equal(
+      (
+        await ctx.executeTool({
+          agent,
+          name: "write",
+          arguments: { path: "src/app.js", content: "v1" }
+        })
+      ).passedThrough,
+      true
+    );
+
+    // 2. Append "暂停" while eventAt(1) throws -> MUST fail-closed and block without overwriting state
+    log.push({
+      seq: 1,
+      type: "user/message",
+      time: 2000,
+      data: { content: [{ type: "text", text: "暂停" }], source: { kind: "user" } }
+    });
+    failIndices.add(1);
+    assertBlocked(
+      await ctx.executeTool({
+        agent,
+        name: "write",
+        arguments: { path: "src/app.js", content: "v2" }
+      })
+    );
+
+    // 3. Recover eventAt(1) -> reads "暂停", persists PLANNING, remains blocked
+    failIndices.delete(1);
+    assertBlocked(
+      await ctx.executeTool({
+        agent,
+        name: "write",
+        arguments: { path: "src/app.js", content: "v2" }
+      })
+    );
+
+    // 4. Re-unlock with "开工"
+    log.push({
+      seq: 2,
+      type: "user/message",
+      time: 3000,
+      data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+    });
+    assert.equal(
+      (
+        await ctx.executeTool({
+          agent,
+          name: "write",
+          arguments: { path: "src/app.js", content: "v3" }
+        })
+      ).passedThrough,
+      true
+    );
+
+    // 5. Append neutral message while eventAt(3) throws -> fail-closed during error, resumes EXECUTING after recovery
+    log.push({
+      seq: 3,
+      type: "user/message",
+      time: 4000,
+      data: { content: [{ type: "text", text: "顺便帮我看下格式" }], source: { kind: "user" } }
+    });
+    failIndices.add(3);
+    assertBlocked(
+      await ctx.executeTool({
+        agent,
+        name: "write",
+        arguments: { path: "src/app.js", content: "v4" }
+      })
+    );
+
+    failIndices.delete(3);
+    assert.equal(
+      (
+        await ctx.executeTool({
+          agent,
+          name: "write",
+          arguments: { path: "src/app.js", content: "v4" }
+        })
+      ).passedThrough,
+      true
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("go-guard works cleanly on strict Cordis Proxy without inject errors", async () => {
+  const env = setupTempEnv();
+  try {
+    const rootSession = { id: "sess-strict-gg", header: { origin: "user" }, cwd: env.workspace };
+    const sessionsMap = new Map([["sess-strict-gg", rootSession]]);
+    const base = createMockContext(sessionsMap);
+    const allowed = new Set(["get", "on", "emit", "emitSessionEvent", "executeTool"]);
+    const strictCtx = new Proxy(base, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && !allowed.has(prop)) {
+          throw new Error(`cannot get property "${prop}" without inject`);
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+
+    apply(strictCtx, { stateDir: env.stateDir });
+    const resBlocked = await strictCtx.executeTool({
+      session: rootSession,
+      tool: "write",
+      arguments: { path: "src/app.js", content: "x" }
+    });
+    assertBlocked(resBlocked);
+
+    strictCtx.emitSessionEvent(rootSession, {
+      type: "user/message",
+      id: "m-strict",
+      data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+    });
+    const resAllowed = await strictCtx.executeTool({
+      session: rootSession,
+      tool: "write",
+      arguments: { path: "src/app.js", content: "x" }
+    });
+    assert.equal(resAllowed.passedThrough, true);
   } finally {
     env.cleanup();
   }

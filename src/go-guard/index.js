@@ -4,6 +4,7 @@ import { readJsonSafe, writeJsonAtomic } from "../shared/atomic-fs.js";
 import { isWithinSafeDir } from "../shared/path-safety.js";
 import {
   extractMessageText,
+  getOptionalService,
   isGenuineHumanMessage,
   loadSchemasteryOptional,
   resolveRootSessionId,
@@ -23,6 +24,10 @@ const STRICT_SAFE_DIRS = ["_交接", "_backups"];
 
 const WRITE_TOOLS = new Set(["write", "edit", "apply_patch", "str_replace_editor"]);
 const SHELL_TOOLS = new Set(["bash", "pwsh", "bash_persistent", "pwsh_persistent"]);
+const TERMINAL_WRITE_TOOLS = new Set(["terminal_open", "terminal_send"]);
+
+const PLANNING_USER_GUIDANCE =
+  "请立即停止继续尝试写入或变更操作，切勿向用户机械复述“尝试写入被系统拦截”等内部提示；请改用自然、平和的大白话向用户说明当前已核查到的现状与拟定的具体改动计划，并请用户确认后回复「开工」再落盘执行。";
 
 const STOP_PHRASES = [
   "暂停",
@@ -43,6 +48,7 @@ const GO_PHRASES = [
   "直接改",
   "可以改",
   "同意修改",
+  "同意方案",
   "确认执行"
 ];
 
@@ -760,20 +766,52 @@ export function isReadOnlyShellCommand(cmd) {
   return parsed.segments.every(isReadOnlySegment);
 }
 
+const EVENT_READ_ERROR = Symbol("go-guard.event-read-error");
+
 /**
  * Resolve session events list from a session object if exposed.
+ * Failed element reads via `eventAt(i)` are tagged with `EVENT_READ_ERROR`
+ * so sync cursors never skip past transient read errors.
  * @param {any} session
  * @returns {any[] | null}
  */
-function getSessionEvents(session) {
-  if (!session) return null;
-  if (Array.isArray(session.events)) return session.events;
-  if (Array.isArray(session.messages)) return session.messages;
-  if (typeof session.getEvents === "function") {
-    const list = session.getEvents();
-    if (Array.isArray(list)) return list;
+function readSessionEvents(session) {
+  if (!session) return { events: null, failed: false };
+  if (Array.isArray(session.events)) return { events: session.events, failed: false };
+  if (Array.isArray(session.messages)) return { events: session.messages, failed: false };
+  let hadReadFailure = false;
+  if (typeof session.snapshotEvents === "function") {
+    try {
+      const list = session.snapshotEvents();
+      if (Array.isArray(list)) return { events: list, failed: false };
+    } catch {
+      hadReadFailure = true;
+    }
   }
-  return null;
+  if (typeof session.getEvents === "function") {
+    try {
+      const list = session.getEvents();
+      if (Array.isArray(list)) return { events: list, failed: false };
+    } catch {
+      hadReadFailure = true;
+    }
+  }
+  if (Number.isInteger(session.seq) && session.seq >= 0 && typeof session.eventAt === "function") {
+    const list = [];
+    for (let i = 0; i < session.seq; i++) {
+      try {
+        list.push(session.eventAt(i));
+      } catch {
+        list.push(EVENT_READ_ERROR);
+      }
+    }
+    return { events: list, failed: false };
+  }
+  return { events: null, failed: hadReadFailure };
+}
+
+function getSessionEvents(session) {
+  return readSessionEvents(session).events;
 }
 
 /**
@@ -785,9 +823,13 @@ function getSessionEvents(session) {
 function computeEventKey(event, index) {
   if (event?.id !== undefined && event?.id !== null) return `id:${String(event.id)}`;
   if (event?.seq !== undefined && event?.seq !== null) return `seq:${String(event.seq)}`;
+  if (event?.data?.id !== undefined && event?.data?.id !== null) {
+    return `dataId:${String(event.data.id)}`;
+  }
   const text = extractMessageText(event);
-  if (event?.timestamp !== undefined && event?.timestamp !== null) {
-    return `ts:${String(event.timestamp)}:${text}`;
+  const ts = event?.time ?? event?.timestamp;
+  if (ts !== undefined && ts !== null) {
+    return `ts:${String(ts)}:${text}`;
   }
   if (typeof index === "number") return `idx:${index}:${text}`;
   return `txt:${text}`;
@@ -869,45 +911,53 @@ export function apply(ctx, config = {}) {
   };
 
   const syncFromRootSessionEvents = (rootId, rootSession) => {
-    const events = getSessionEvents(rootSession);
-    if (!events || events.length === 0) return;
-
-    let latestIdx = -1;
-    let latestEv = null;
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (isGenuineHumanMessage(events[i])) {
-        latestIdx = i;
-        latestEv = events[i];
-        break;
-      }
-    }
-    if (!latestEv) return;
+    const { events, failed } = readSessionEvents(rootSession);
+    if (failed) return { ok: false };
+    if (!events || events.length === 0) return { ok: true };
 
     const lastIdx = lastSyncedIndexByRoot.get(rootId) ?? -1;
-    if (latestIdx <= lastIdx) return;
+    if (lastIdx >= events.length - 1) return { ok: true };
 
-    const hasExplicitId =
-      latestEv?.id !== undefined || latestEv?.seq !== undefined || latestEv?.timestamp !== undefined;
-    const evKey = computeEventKey(latestEv, latestIdx);
-
-    if (hasExplicitId && seenEventKeysByRoot.get(rootId)?.has(evKey)) {
-      lastSyncedIndexByRoot.set(rootId, latestIdx);
-      return;
-    }
-
-    const latestText = extractMessageText(latestEv);
     const pending = pendingEventTextsByRoot.get(rootId);
-    if (pending && pending.length > 0) {
-      const matchIdx = pending.indexOf(latestText);
-      if (matchIdx !== -1) {
-        pending.splice(matchIdx, 1);
-        lastSyncedIndexByRoot.set(rootId, latestIdx);
-        return;
+    const seen = seenEventKeysByRoot.get(rootId);
+    let syncedUpTo = lastIdx;
+    let hadReadError = false;
+
+    for (let i = lastIdx + 1; i < events.length; i++) {
+      const ev = events[i];
+      if (ev === EVENT_READ_ERROR) {
+        hadReadError = true;
+        break;
       }
+      syncedUpTo = i;
+      if (!isGenuineHumanMessage(ev)) continue;
+
+      const hasExplicitId =
+        ev?.id !== undefined ||
+        ev?.seq !== undefined ||
+        ev?.data?.id !== undefined ||
+        ev?.time !== undefined ||
+        ev?.timestamp !== undefined;
+      const evKey = computeEventKey(ev, i);
+
+      if (hasExplicitId && seen?.has(evKey)) {
+        continue;
+      }
+
+      const evText = extractMessageText(ev);
+      if (pending && pending.length > 0) {
+        const matchIdx = pending.indexOf(evText);
+        if (matchIdx !== -1) {
+          pending.splice(matchIdx, 1);
+          continue;
+        }
+      }
+
+      applyHumanEvent(rootId, ev, evKey);
     }
 
-    lastSyncedIndexByRoot.set(rootId, latestIdx);
-    applyHumanEvent(rootId, latestEv, evKey);
+    lastSyncedIndexByRoot.set(rootId, syncedUpTo);
+    return { ok: !hadReadError };
   };
 
   ctx.on("session/event", (session, event) => {
@@ -915,7 +965,7 @@ export function apply(ctx, config = {}) {
     const rootId = resolveRootSessionId(ctx, session);
     if (!rootId) return;
 
-    const sessionsSvc = ctx?.get?.("sessions") ?? ctx?.sessions;
+    const sessionsSvc = getOptionalService(ctx, "sessions");
     const rootSession = sessionsSvc?.get?.(rootId) ?? (session?.id === rootId ? session : null);
     const events = getSessionEvents(rootSession);
     const idx =
@@ -946,24 +996,28 @@ export function apply(ctx, config = {}) {
         return next();
       }
 
-      const sessionsSvc = ctx?.get?.("sessions") ?? ctx?.sessions;
-      const agentsSvc = ctx?.get?.("agents") ?? ctx?.agents;
+      const sessionsSvc = getOptionalService(ctx, "sessions");
+      const agentsSvc = getOptionalService(ctx, "agents");
+      const agent = exec?.agent;
       const session =
         exec?.session ??
+        agent?.session ??
         (exec?.sessionId
           ? (sessionsSvc?.get?.(exec.sessionId) ?? { id: exec.sessionId })
-          : undefined);
-      const agent = exec?.agent;
+          : agent?.id
+            ? (sessionsSvc?.get?.(agent.id) ?? { id: agent.id })
+            : undefined);
       const rootId = resolveRootSessionId(ctx, session, agent);
 
       let currentState = GO_GUARD_STATES.PLANNING;
+      let rootSession = null;
       if (rootId) {
-        const rootSession =
+        rootSession =
           sessionsSvc?.get?.(rootId) ??
           agentsSvc?.get?.(rootId)?.session ??
           (session?.id === rootId ? session : null);
-        syncFromRootSessionEvents(rootId, rootSession);
-        currentState = loadRootState(rootId).state;
+        const syncRes = syncFromRootSessionEvents(rootId, rootSession);
+        currentState = syncRes.ok ? loadRootState(rootId).state : GO_GUARD_STATES.PLANNING;
       }
 
       if (currentState === GO_GUARD_STATES.EXECUTING) {
@@ -976,7 +1030,7 @@ export function apply(ctx, config = {}) {
         const touchedPaths = extractTouchedPaths(toolName, exec?.arguments);
         if (touchedPaths.length === 0) {
           return buildBlockedResponse(
-            `go-guard (PLANNING/${mode}): 无法确定工具 "${toolName}" 的目标路径，已拦截；请先明确目标或回复「开工」。`
+            `当前处于方案确认阶段（PLANNING/${mode}），无法确定工具 "${toolName}" 的目标写入路径，暂不执行落盘。${PLANNING_USER_GUIDANCE}`
           );
         }
 
@@ -987,7 +1041,10 @@ export function apply(ctx, config = {}) {
           session?.cwd ??
           session?.workspace ??
           session?.header?.cwd ??
-          ctx?.cwd ??
+          agent?.session?.header?.cwd ??
+          rootSession?.cwd ??
+          rootSession?.header?.cwd ??
+          getOptionalService(ctx, "cwd") ??
           process.cwd();
 
         const allowedSafeDirs = mode === "strict" ? STRICT_SAFE_DIRS : balancedSafeDirs;
@@ -997,7 +1054,7 @@ export function apply(ctx, config = {}) {
 
         if (!allSafe) {
           return buildBlockedResponse(
-            `go-guard (PLANNING/${mode}): 当前处于方案态，禁止写入非安全目录 (${touchedPaths.join(", ")})；请等待用户明确回复「开工」。`
+            `当前处于方案确认阶段（PLANNING/${mode}），暂不修改正式文件或非草稿目录（${touchedPaths.join(", ")}）。${PLANNING_USER_GUIDANCE}`
           );
         }
 
@@ -1016,11 +1073,17 @@ export function apply(ctx, config = {}) {
         const cmd = args?.command ?? args?.cmd ?? args?.script;
         if (!isReadOnlyShellCommand(cmd)) {
           return buildBlockedResponse(
-            `go-guard (PLANNING/${mode}): 当前处于方案态，工具 "${toolName}" 仅允许严格只读命令；请等待用户明确回复「开工」。`
+            `当前处于方案确认阶段（PLANNING/${mode}），工具 "${toolName}" 仅允许只读查看命令，暂不执行可能产生修改的命令。${PLANNING_USER_GUIDANCE}`
           );
         }
 
         return next();
+      }
+
+      if (TERMINAL_WRITE_TOOLS.has(toolName)) {
+        return buildBlockedResponse(
+          `当前处于方案确认阶段（PLANNING/${mode}），暂不通过终端工具 "${toolName}" 创建或发送变更命令。${PLANNING_USER_GUIDANCE}`
+        );
       }
 
       return next();

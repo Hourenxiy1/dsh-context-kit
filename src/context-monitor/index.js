@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { readJsonSafe, writeJsonAtomic } from "../shared/atomic-fs.js";
 import {
   fallbackCreateUserMessage,
+  getOptionalService,
   isGenuineHumanMessage,
   isSubagentSession,
   loadDshLlmOptional,
@@ -182,10 +183,34 @@ function resolveUsage(ev, lastAssistantStreamChunk) {
   return extractStreamUsageFallback(stream);
 }
 
-function extractFirstTokenTimeFallback(stream) {
-  if (!Array.isArray(stream)) return undefined;
+function inspectFirstTokenTimeFallback(stream) {
+  if (!Array.isArray(stream)) return { hasToken: false, time: undefined };
   for (const chunk of stream) {
     if (!chunk || typeof chunk !== "object") continue;
+    if (chunk.type === "reasoning-chunks" || chunk.type === "text-chunks") {
+      if (
+        Array.isArray(chunk.texts) &&
+        chunk.texts.some((t) => typeof t === "string" && t.length > 0)
+      ) {
+        return { hasToken: true, time: parseTimestampMs(chunk.time0) };
+      }
+      continue;
+    }
+    if (chunk.type === "chunk" && chunk.chunk && typeof chunk.chunk === "object") {
+      const inner = chunk.chunk;
+      const isInnerDelta =
+        inner.type === "text-delta" ||
+        inner.type === "reasoning-delta" ||
+        inner.type === "text" ||
+        inner.type === "delta";
+      const hasInnerContent =
+        (typeof inner.delta === "string" && inner.delta.length > 0) ||
+        (typeof inner.text === "string" && inner.text.length > 0);
+      if (isInnerDelta && hasInnerContent) {
+        return { hasToken: true, time: parseTimestampMs(chunk.time ?? inner.time ?? inner.timestamp) };
+      }
+      continue;
+    }
     const isDeltaChunk =
       chunk.type === "text-delta" ||
       chunk.type === "reasoning-delta" ||
@@ -195,25 +220,34 @@ function extractFirstTokenTimeFallback(stream) {
       (typeof chunk.delta === "string" && chunk.delta.length > 0) ||
       (typeof chunk.text === "string" && chunk.text.length > 0);
     if (isDeltaChunk && hasContent) {
-      return parseTimestampMs(chunk.time ?? chunk.timestamp);
+      return { hasToken: true, time: parseTimestampMs(chunk.time ?? chunk.timestamp) };
     }
   }
-  return undefined;
+  return { hasToken: false, time: undefined };
 }
 
-function resolveFirstTokenTime(ev, matchingAttempt, assistantStreamFirstTokenTime) {
+function resolveFirstTokenTime(ev, matchingAttempts, assistantStreamFirstTokenTime) {
   const primaryStream = ev?.data?.stream;
-  const attemptStream = matchingAttempt?.data?.stream;
+  const attemptList = Array.isArray(matchingAttempts)
+    ? matchingAttempts
+    : matchingAttempts
+      ? [matchingAttempts]
+      : [];
 
   if (typeof assistantStreamFirstTokenTime === "function") {
     try {
+      for (const attempt of attemptList) {
+        const attemptStream = attempt?.data?.stream;
+        if (attemptStream !== undefined) {
+          const t = parseTimestampMs(assistantStreamFirstTokenTime(attemptStream));
+          if (t !== undefined) return t;
+          if (inspectFirstTokenTimeFallback(attemptStream).hasToken) return undefined;
+        }
+      }
       if (primaryStream !== undefined) {
         const t = parseTimestampMs(assistantStreamFirstTokenTime(primaryStream));
         if (t !== undefined) return t;
-      }
-      if (attemptStream !== undefined) {
-        const t = parseTimestampMs(assistantStreamFirstTokenTime(attemptStream));
-        if (t !== undefined) return t;
+        if (inspectFirstTokenTimeFallback(primaryStream).hasToken) return undefined;
       }
     } catch {
       return undefined;
@@ -221,10 +255,23 @@ function resolveFirstTokenTime(ev, matchingAttempt, assistantStreamFirstTokenTim
     return undefined;
   }
 
-  return (
-    extractFirstTokenTimeFallback(primaryStream) ??
-    extractFirstTokenTimeFallback(attemptStream)
-  );
+  for (const attempt of attemptList) {
+    const attemptStream = attempt?.data?.stream;
+    if (attemptStream === undefined) continue;
+    const inspected = inspectFirstTokenTimeFallback(attemptStream);
+    if (inspected.hasToken) {
+      return inspected.time;
+    }
+  }
+
+  if (primaryStream !== undefined) {
+    const inspected = inspectFirstTokenTimeFallback(primaryStream);
+    if (inspected.hasToken) {
+      return inspected.time;
+    }
+  }
+
+  return undefined;
 }
 
 function stepKeyOf(ev) {
@@ -246,7 +293,7 @@ export function collectTelemetry(ctx, session, deps = {}) {
   let pressureTokens;
   let contextWindow;
   try {
-    const tokenMeter = ctx?.get?.("tokenMeter") ?? ctx?.tokenMeter;
+    const tokenMeter = getOptionalService(ctx, "tokenMeter");
     const pressure =
       typeof tokenMeter?.contextPressure === "function"
         ? tokenMeter.contextPressure(session)
@@ -269,11 +316,12 @@ export function collectTelemetry(ctx, session, deps = {}) {
 
   const stepStartByKey = new Map();
   let latestStepStartTime;
-  const attemptByKey = new Map();
-  let latestAttemptEvent = null;
+  const attemptsByKey = new Map();
+  const unkeyedAttempts = [];
 
   let latestAssistantEvent = null;
   let latestAssistantIdx = -1;
+  let latestAssistantSeq;
   let latestAssistantTime;
   let latestUsage = null;
   let latestTtftMs = null;
@@ -316,23 +364,38 @@ export function collectTelemetry(ctx, session, deps = {}) {
       continue;
     }
 
+    if (ev.type === "turn/start") {
+      latestStepStartTime = undefined;
+      unkeyedAttempts.length = 0;
+      continue;
+    }
+
     if (ev.type === "step/start") {
+      unkeyedAttempts.length = 0;
       const startTime = parseTimestampMs(ev.time ?? ev.data?.time ?? ev.timestamp);
-      if (startTime !== undefined) {
-        latestStepStartTime = startTime;
-        const key = stepKeyOf(ev);
-        if (key !== null) {
+      const key = stepKeyOf(ev);
+      if (key !== null) {
+        latestStepStartTime = undefined;
+        if (startTime !== undefined) {
           stepStartByKey.set(key, startTime);
         }
+      } else {
+        latestStepStartTime = startTime;
       }
       continue;
     }
 
     if (ev.type === "assistant/attempt") {
-      latestAttemptEvent = ev;
       const key = stepKeyOf(ev);
       if (key !== null) {
-        attemptByKey.set(key, ev);
+        let list = attemptsByKey.get(key);
+        if (!list) {
+          list = [];
+          attemptsByKey.set(key, list);
+        }
+        list.push(ev);
+      } else {
+        unkeyedAttempts.push(ev);
       }
       continue;
     }
@@ -340,6 +403,7 @@ export function collectTelemetry(ctx, session, deps = {}) {
     if (ev.type === "assistant/message") {
       latestAssistantEvent = ev;
       latestAssistantIdx = i;
+      latestAssistantSeq = seq;
       latestAssistantTime = parseTimestampMs(ev.time ?? ev.data?.time ?? ev.timestamp);
 
       const usage = resolveUsage(ev, deps.lastAssistantStreamChunk);
@@ -349,11 +413,11 @@ export function collectTelemetry(ctx, session, deps = {}) {
 
       const key = stepKeyOf(ev);
       const stepStartTime = key !== null ? stepStartByKey.get(key) : latestStepStartTime;
-      const matchingAttempt = key !== null ? attemptByKey.get(key) : latestAttemptEvent;
+      const matchingAttempts = key !== null ? (attemptsByKey.get(key) ?? []) : unkeyedAttempts;
       if (stepStartTime !== undefined) {
         const firstTokenTime = resolveFirstTokenTime(
           ev,
-          matchingAttempt,
+          matchingAttempts,
           deps.assistantStreamFirstTokenTime
         );
         if (firstTokenTime !== undefined) {
@@ -363,6 +427,65 @@ export function collectTelemetry(ctx, session, deps = {}) {
         }
       } else {
         latestTtftMs = null;
+      }
+      if (key === null) {
+        latestStepStartTime = undefined;
+        unkeyedAttempts.length = 0;
+      }
+    }
+  }
+
+  // Fallback for real DSH sessions where step/start & assistant/attempt lack surfaceOp
+  // and therefore live in session.eventAt(seq) rather than session.surface.nodes.
+  if (
+    latestAssistantEvent !== null &&
+    latestTtftMs === null &&
+    typeof session?.eventAt === "function"
+  ) {
+    const assistantSeq = Number.isInteger(latestAssistantEvent.seq)
+      ? latestAssistantEvent.seq
+      : latestAssistantSeq;
+    if (Number.isInteger(assistantSeq) && assistantSeq > 0) {
+      const targetKey = stepKeyOf(latestAssistantEvent);
+      let matchedStepStartTime;
+      const matchedAttempts = [];
+      for (let s = assistantSeq - 1; s >= 0; s--) {
+        let ev;
+        try {
+          ev = session.eventAt(s);
+        } catch {
+          ev = undefined;
+        }
+        if (!ev || typeof ev !== "object") continue;
+
+        if (ev.type === "assistant/attempt") {
+          if (targetKey === null || stepKeyOf(ev) === targetKey) {
+            matchedAttempts.unshift(ev);
+          }
+          continue;
+        }
+
+        if (ev.type === "step/start") {
+          if (targetKey === null || stepKeyOf(ev) === targetKey) {
+            matchedStepStartTime = parseTimestampMs(ev.time ?? ev.data?.time ?? ev.timestamp);
+          }
+          break;
+        }
+
+        if (ev.type === "turn/start" || ev.type === "assistant/message") {
+          break;
+        }
+      }
+
+      if (matchedStepStartTime !== undefined) {
+        const firstTokenTime = resolveFirstTokenTime(
+          latestAssistantEvent,
+          matchedAttempts,
+          deps.assistantStreamFirstTokenTime
+        );
+        if (firstTokenTime !== undefined) {
+          latestTtftMs = Math.max(0, firstTokenTime - matchedStepStartTime);
+        }
       }
     }
   }

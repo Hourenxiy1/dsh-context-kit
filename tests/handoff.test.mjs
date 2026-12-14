@@ -16,6 +16,11 @@ function createMockDshEnv({
   initialAgents = [],
   initialSessions = [],
   withUiWorkspace = true,
+  withUnpinSession = true,
+  unpinThrows = false,
+  unpinReturnsFalse = false,
+  strictProxy = false,
+  followupRejects = false,
   defaultSelection = { provider: "deepseek", model: "deepseek-chat", reasoningEffort: "medium" }
 } = {}) {
   const registeredTools = [];
@@ -24,6 +29,8 @@ function createMockDshEnv({
   const attachedCalls = [];
   const renameCalls = [];
   const pinnedIds = [];
+  const unpinnedIds = [];
+  const unpinAttemptIds = [];
   const archivedIds = new Set();
   const archiveCalls = [];
   const followupCalls = [];
@@ -69,7 +76,7 @@ function createMockDshEnv({
     get(id) {
       return agentsMap.get(id);
     },
-    async create({ agentOptions, meta }) {
+    async create({ sessionId, agentOptions, meta, setup }) {
       const id = `new-sess-${nextSeq++}`;
       const sessionObj = {
         id,
@@ -87,12 +94,15 @@ function createMockDshEnv({
         },
         followup(msg) {
           followupCalls.push({ sessionId: id, msg });
+          if (followupRejects) {
+            return Promise.reject(new Error("simulated prewarm failure"));
+          }
           return Promise.resolve();
         }
       };
       agentsMap.set(id, agentObj);
       sessionsMap.set(id, sessionObj);
-      createdCalls.push({ id, agentOptions, meta });
+      createdCalls.push({ id, sessionId, agentOptions, meta, setup });
       return { agent: agentObj };
     }
   };
@@ -117,6 +127,20 @@ function createMockDshEnv({
     async pinSession(sid) {
       pinnedIds.push(sid);
     },
+    ...(withUnpinSession
+      ? {
+          async unpinSession(sid) {
+            unpinAttemptIds.push(sid);
+            if (unpinThrows) {
+              throw new Error("simulated unpin failure");
+            }
+            if (unpinReturnsFalse) {
+              return false;
+            }
+            unpinnedIds.push(sid);
+          }
+        }
+      : {}),
     async archiveSession(sid) {
       archivedIds.add(sid);
       archiveCalls.push(sid);
@@ -162,7 +186,7 @@ function createMockDshEnv({
     services.set("uiWorkspace", uiWorkspaceSvc);
   }
 
-  const ctx = {
+  const baseCtx = {
     tools: toolsSvc,
     agents: agentsSvc,
     sessions: sessionsSvc,
@@ -185,6 +209,18 @@ function createMockDshEnv({
     }
   };
 
+  const allowedDirectProps = new Set(["get", "on", "emit", "tools", "agents"]);
+  const ctx = strictProxy
+    ? new Proxy(baseCtx, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && !allowedDirectProps.has(prop)) {
+            throw new Error(`cannot get property "${prop}" without inject`);
+          }
+          return Reflect.get(target, prop, receiver);
+        }
+      })
+    : baseCtx;
+
   return {
     ctx,
     registeredTools,
@@ -192,6 +228,8 @@ function createMockDshEnv({
     attachedCalls,
     renameCalls,
     pinnedIds,
+    unpinnedIds,
+    unpinAttemptIds,
     archivedIds,
     archiveCalls,
     followupCalls,
@@ -214,6 +252,37 @@ function assertMatchesOutputSchema(schema, value) {
   for (const key of Object.keys(value)) {
     assert.ok(allowed.has(key), `Unexpected output field under additionalProperties:false: ${key}`);
     assert.notEqual(value[key], undefined, `Output field ${key} must not be undefined`);
+    const propSchema = schema.properties[key];
+    if (propSchema.enum) {
+      assert.ok(propSchema.enum.includes(value[key]), `Output field ${key} invalid enum value: ${value[key]}`);
+    }
+    if (propSchema.type === "string") {
+      assert.equal(typeof value[key], "string", `Output field ${key} must be string`);
+    } else if (propSchema.type === "boolean") {
+      assert.equal(typeof value[key], "boolean", `Output field ${key} must be boolean`);
+    } else if (propSchema.type === "array") {
+      assert.ok(Array.isArray(value[key]), `Output field ${key} must be array`);
+      if (propSchema.items?.type === "string") {
+        for (const item of value[key]) {
+          assert.equal(typeof item, "string", `Output array ${key} items must be string`);
+        }
+      }
+    }
+  }
+  if (Array.isArray(value.conflicts)) {
+    const itemSchema = schema.properties.conflicts.items;
+    assert.equal(itemSchema.type, "object");
+    assert.equal(itemSchema.additionalProperties, false);
+    const itemAllowed = new Set(Object.keys(itemSchema.properties));
+    for (const item of value.conflicts) {
+      for (const req of itemSchema.required ?? []) {
+        assert.ok(Object.hasOwn(item, req), `Missing required conflict field: ${req}`);
+      }
+      for (const k of Object.keys(item)) {
+        assert.ok(itemAllowed.has(k), `Unexpected conflict field under additionalProperties:false: ${k}`);
+        assert.notEqual(item[k], undefined, `Conflict field ${k} must not be undefined`);
+      }
+    }
   }
 }
 
@@ -271,7 +340,7 @@ test("returns error cleanly when handoffFile is missing or invalid UTF-8", async
   }
 });
 
-test("same-workspace handoff creates, attaches, renames with live Session, pins, records lineage, prewarms read-only, and defers archive until idle", async () => {
+test("same-workspace handoff creates, attaches, renames with live Session, pins new, unpins old without archiving, records lineage, and prewarms read-only", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-same-"));
   try {
     const handoffDir = join(dir, "_交接");
@@ -281,7 +350,7 @@ test("same-workspace handoff creates, attaches, renames with live Session, pins,
     writeFileSync(handoffFile, "\uFEFF# 交接单\n已完成只读调研，待下一窗口开工。\n", "utf8");
 
     const lineageFile = join(dir, "state", "handoff-lineage.json");
-    const currentSession = { id: "sess-a", header: { cwd: dir } };
+    const currentSession = { id: "sess-a", title: "阶段一调研窗口", header: { cwd: dir } };
     const currentAgent = { id: "sess-a", status: "running", session: currentSession };
 
     const env = createMockDshEnv({
@@ -307,20 +376,23 @@ test("same-workspace handoff creates, attaches, renames with live Session, pins,
     assert.equal(res.mode, "handoff");
     assert.equal(res.newSessionId, "new-sess-1");
     assert.equal(res.pinned, true);
+    assert.equal(res.unpinnedCurrent, true);
     assert.equal(res.prewarmed, true);
-    assert.equal(res.archiveScheduled, true);
+    assert.equal(res.archiveScheduled, false);
     assert.equal(res.uiOpened, true);
     assert.deepEqual(res.ancestors, ["sess-a"]);
     assert.equal(res.handoffFile, handoffFile);
 
-    // Verify agents.create received cwd & lazy agentOptions getters
+    // Verify agents.create received minted UUID sessionId, cwd & lazy agentOptions getters
     assert.equal(env.createdCalls.length, 1);
+    assert.match(env.createdCalls[0].sessionId, /^session-[0-9a-f-]{36}$/i);
     assert.equal(env.createdCalls[0].meta.cwd, dir);
     assert.equal(env.createdCalls[0].agentOptions.model, "deepseek-chat");
 
-    // Verify attach & pin
+    // Verify attach, pin new & auto-unpin previous
     assert.deepEqual(env.attachedCalls, [{ workspaceId: "ws-a", sessionId: "new-sess-1" }]);
     assert.deepEqual(env.pinnedIds, ["new-sess-1"]);
+    assert.deepEqual(env.unpinnedIds, ["sess-a"]);
 
     // Verify sessionTitle.rename received the LIVE Session object, NOT string sessionId
     assert.equal(env.renameCalls.length, 1);
@@ -332,44 +404,81 @@ test("same-workspace handoff creates, attaches, renames with live Session, pins,
     // Verify UI jump called
     assert.deepEqual(env.uiOpenCalls, ["new-sess-1"]);
 
-    // Verify background read-only prewarm prompt & zero disallowed session links
+    // Verify background read-only prewarm prompt carries previous title, non-human notice source & zero disallowed session links
     assert.equal(env.followupCalls.length, 1);
+    assert.equal(env.followupCalls[0].msg.source?.kind, "session-handoff");
+    assert.equal(env.followupCalls[0].msg.source?.form, "notice");
     const prewarmText = env.followupCalls[0].msg.content[0].text;
     assert.ok(prewarmText.includes(handoffFile));
+    assert.ok(prewarmText.includes("阶段一调研窗口"));
     assert.ok(prewarmText.includes("只读"));
     assert.ok(prewarmText.includes("等待用户指令"));
     assert.equal(prewarmText.includes(DISALLOWED_PROTOCOL), false);
+    assert.ok(res.message.includes("阶段一调研窗口"));
+    assert.ok(res.message.includes("取消置顶"));
     assert.equal(res.message.includes(DISALLOWED_PROTOCOL), false);
 
     const rendered = tool.output.render({}, res);
     assert.equal(rendered[0].type, "text");
     assert.equal(rendered[0].text.includes(DISALLOWED_PROTOCOL), false);
 
-    // Verify lineage file persisted
+    // Verify lineage file persisted with parentTitle
     const lineageData = JSON.parse(readFileSync(lineageFile, "utf8"));
     assert.deepEqual(lineageData.sessions["new-sess-1"].ancestors, ["sess-a"]);
     assert.equal(lineageData.sessions["new-sess-1"].parentSessionId, "sess-a");
+    assert.equal(lineageData.sessions["new-sess-1"].parentTitle, "阶段一调研窗口");
 
-    // Verify deferred archive: NOT called synchronously during execute!
+    // Verify default handoff does NOT archive old window even after returning to idle
+    currentAgent.status = "idle";
+    env.ctx.emit("agent/status", currentAgent, "idle");
     assert.deepEqual(env.archiveCalls, []);
     assert.equal(env.archivedIds.has("sess-a"), false);
 
-    // Transition another unrelated agent to idle -> should NOT archive sess-a
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit archiveCurrent: true skips unpinSession and defers archive strictly until idle", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-archive-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Explicit archive\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+    const currentSession = { id: "sess-arc", header: { cwd: dir } };
+    const currentAgent = { id: "sess-arc", status: "running", session: currentSession };
+
+    const env = createMockDshEnv({
+      workspaces: [{ id: "ws-arc", path: dir, sessionIds: ["sess-arc"] }],
+      initialAgents: [currentAgent],
+      initialSessions: [currentSession]
+    });
+
+    await handoffPlugin.apply(env.ctx, { lineageFile, archiveFallbackMs: 60000 });
+    const tool = env.registeredTools[0];
+
+    const res = await tool.execute(
+      { title: "显式归档新窗口", handoffFile, archiveCurrent: true },
+      { agent: currentAgent }
+    );
+
+    assert.equal(res.status, "ok");
+    assert.equal(res.archiveScheduled, true);
+    assert.equal(res.unpinnedCurrent, false);
+    assert.deepEqual(env.unpinnedIds, []);
+
+    // Not archived synchronously or by unrelated agent idle
+    assert.deepEqual(env.archiveCalls, []);
     env.ctx.emit("agent/status", { id: "other-agent" }, "idle");
     assert.deepEqual(env.archiveCalls, []);
 
-    // Transition currentAgent to "running" -> still NOT archived
-    env.ctx.emit("agent/status", currentAgent, "running");
-    assert.deepEqual(env.archiveCalls, []);
-
-    // Transition currentAgent to "idle" -> MUST archive sess-a once!
+    // Transition currentAgent to "idle" -> MUST archive once
     currentAgent.status = "idle";
     env.ctx.emit("agent/status", currentAgent, "idle");
-    assert.deepEqual(env.archiveCalls, ["sess-a"]);
-
-    // Subsequent idle events must not double-archive
+    assert.deepEqual(env.archiveCalls, ["sess-arc"]);
     env.ctx.emit("agent/status", currentAgent, "idle");
-    assert.deepEqual(env.archiveCalls, ["sess-a"]);
+    assert.deepEqual(env.archiveCalls, ["sess-arc"]);
 
     env.ctx.emit("dispose");
   } finally {
@@ -489,7 +598,7 @@ test("cross-workspace collision detection blocks duplicate creation and forceNew
     assert.ok(renderedConflict[0].text.includes("target-active"));
     assert.equal(renderedConflict[0].text.includes(DISALLOWED_PROTOCOL), false);
 
-    // 2. With forceNew: true (and dispatch mode) -> creates session, archiveCurrent defaults to false
+    // 2. With forceNew: true (and dispatch mode) -> creates session, archiveCurrent & unpinnedCurrent default to false
     const forcedRes = await tool.execute(
       {
         title: "跨区强制派单",
@@ -504,9 +613,26 @@ test("cross-workspace collision detection blocks duplicate creation and forceNew
     assertMatchesOutputSchema(tool.output.schema, forcedRes);
     assert.equal(forcedRes.mode, "dispatch");
     assert.equal(forcedRes.archiveScheduled, false);
+    assert.equal(forcedRes.unpinnedCurrent, false);
     assert.equal(env.createdCalls.length, 1);
     assert.equal(env.createdCalls[0].meta.cwd, wsB);
     assert.equal(env.archiveCalls.length, 0);
+    assert.deepEqual(env.unpinnedIds, []);
+
+    // 3. Cross-workspace mode: "handoff" also defaults unpinnedCurrent to false (keeps Hub pinned)
+    const crossHandoffRes = await tool.execute(
+      {
+        title: "跨区接力",
+        handoffFile,
+        mode: "handoff",
+        targetWorkspacePath: wsB,
+        forceNew: true
+      },
+      { agent: curAgent }
+    );
+    assert.equal(crossHandoffRes.status, "ok");
+    assert.equal(crossHandoffRes.unpinnedCurrent, false);
+    assert.deepEqual(env.unpinnedIds, []);
 
     env.ctx.emit("dispose");
   } finally {
@@ -577,7 +703,10 @@ test("deferred archive fallback timer archives only after agent.status becomes i
     await handoffPlugin.apply(env.ctx, { lineageFile, archiveFallbackMs: 30 });
     const tool = env.registeredTools[0];
 
-    const res = await tool.execute({ title: "Timer Handoff", handoffFile }, { agent: curAgent });
+    const res = await tool.execute(
+      { title: "Timer Handoff", handoffFile, archiveCurrent: true },
+      { agent: curAgent }
+    );
     assert.equal(res.status, "ok");
     assert.equal(res.archiveScheduled, true);
 
@@ -638,7 +767,10 @@ test("preserves structurally invalid lineage file, serializes concurrent dispatc
     assert.ok(r1.message.includes("谱系记录告警"));
 
     // 3. Long turn exceeding MAX_FALLBACK_POLLS (10 * 5ms) still archives when agent/status idle fires later
-    const hRes = await tool.execute({ title: "长回合交接", handoffFile }, { agent: curAgent });
+    const hRes = await tool.execute(
+      { title: "长回合交接", handoffFile, archiveCurrent: true },
+      { agent: curAgent }
+    );
     assert.equal(hRes.status, "ok");
     await new Promise((r) => setTimeout(r, 80));
     assert.deepEqual(env.archiveCalls, []);
@@ -705,8 +837,395 @@ test("rejects unknown targetWorkspaceId even when path supplied, and still retur
     assertMatchesOutputSchema(tool.output.schema, lockFailRes);
     assert.equal(lockFailRes.newSessionId, "new-sess-1");
     assert.equal(lockFailRes.prewarmed, true);
-    assert.equal(lockFailRes.archiveScheduled, true);
+    assert.equal(lockFailRes.unpinnedCurrent, true);
+    assert.equal(lockFailRes.archiveScheduled, false);
     assert.ok(lockFailRes.message.includes("谱系记录告警"));
+
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolves and mounts agentPresets via setup callback when agentPresets service is available", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-preset-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Preset test\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const curSess = { id: "sess-preset", header: { cwd: dir } };
+    const curAgent = { id: "sess-preset", status: "running", session: curSess };
+    const env = createMockDshEnv({
+      workspaces: [{ id: "ws-p", path: dir, sessionIds: ["sess-preset"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess]
+    });
+
+    const mounted = [];
+    const presetsSvc = {
+      presetForSession(sess) {
+        return sess?.id === "sess-preset" ? "office-default" : undefined;
+      },
+      async resolve(id) {
+        return { id: id || "fallback-preset" };
+      },
+      async mount(agentCtx, id) {
+        mounted.push({ agentCtx, id });
+      }
+    };
+    env.ctx.agentPresets = presetsSvc;
+
+    await handoffPlugin.apply(env.ctx, { lineageFile, archiveFallbackMs: 60000 });
+    const tool = env.registeredTools[0];
+    const res = await tool.execute({ title: "预设接力", handoffFile }, { agent: curAgent });
+
+    assert.equal(res.status, "ok");
+    assert.equal(env.createdCalls.length, 1);
+    assert.equal(env.createdCalls[0].meta.agentPreset, "office-default");
+    assert.equal(typeof env.createdCalls[0].setup, "function");
+
+    const fakeAgentCtx = { isAgentCtx: true };
+    await env.createdCalls[0].setup(fakeAgentCtx);
+    assert.deepEqual(mounted, [{ agentCtx: fakeAgentCtx, id: "office-default" }]);
+
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("apply is synchronous and defines session_handoff using valid DSH Value Schema DSL", () => {
+  assert.equal(handoffPlugin.apply.constructor.name, "Function");
+
+  const env = createMockDshEnv();
+  let capturedRawSpec = null;
+  const applyReturn = handoffPlugin.apply(env.ctx, {
+    lineageFile: join(tmpdir(), "unused-dsl-lineage.json"),
+    defineTool(spec) {
+      capturedRawSpec = spec;
+      return handoffPlugin.fallbackDefineTool(spec);
+    }
+  });
+  assert.equal(applyReturn instanceof Promise, false);
+  assert.equal(env.registeredTools.length, 1);
+  assert.ok(capturedRawSpec);
+
+  // 1. Validate raw parameters DSL is a flat property map without object wrapper
+  const rawParams = capturedRawSpec.parameters;
+  assert.equal(Object.hasOwn(rawParams, "type"), false);
+  assert.equal(Object.hasOwn(rawParams, "properties"), false);
+  assert.equal(Object.hasOwn(rawParams, "required"), false);
+  assert.equal(Object.hasOwn(rawParams, "additionalProperties"), false);
+  assert.equal(rawParams.title.required, true);
+  assert.equal(rawParams.handoffFile.required, true);
+  assert.equal(rawParams.unpinCurrent.type, "boolean");
+  assert.equal(rawParams.archiveCurrent.default, false);
+
+  const allowedDslKeys = new Set([
+    "type",
+    "description",
+    "title",
+    "default",
+    "examples",
+    "enum",
+    "const",
+    "required",
+    "items",
+    "properties",
+    "additionalProperties"
+  ]);
+  for (const [propName, propSpec] of Object.entries(rawParams)) {
+    assert.equal(typeof propSpec, "object", `parameter ${propName} must be object`);
+    assert.notEqual(propSpec.required, false, `parameter ${propName} must not set required: false`);
+    for (const key of Object.keys(propSpec)) {
+      assert.ok(allowedDslKeys.has(key), `disallowed DSL key ${key} on parameter ${propName}`);
+    }
+  }
+
+  // 2. Validate raw output.schema uses per-property required:true instead of object-level required:[]
+  const rawOut = capturedRawSpec.output.schema;
+  assert.equal(rawOut.type, "object");
+  assert.equal(rawOut.additionalProperties, false);
+  assert.equal(Object.hasOwn(rawOut, "required"), false);
+  assert.equal(rawOut.properties.status.required, true);
+  assert.equal(rawOut.properties.message.required, true);
+  assert.equal(rawOut.properties.unpinnedCurrent.type, "boolean");
+
+  const rawConflictItem = rawOut.properties.conflicts.items;
+  assert.equal(rawConflictItem.type, "object");
+  assert.equal(rawConflictItem.additionalProperties, false);
+  assert.equal(Object.hasOwn(rawConflictItem, "required"), false);
+  assert.equal(rawConflictItem.properties.sessionId.required, true);
+  assert.equal(rawConflictItem.properties.title.required, true);
+  assert.equal(rawConflictItem.properties.status.required, true);
+
+  // 3. Verify compiled JSON Schema produced by fallbackDefineTool
+  const compiledTool = env.registeredTools[0];
+  assert.equal(compiledTool.parameters.type, "object");
+  assert.deepEqual(compiledTool.parameters.required, ["title", "handoffFile"]);
+  assert.equal(Object.hasOwn(compiledTool.parameters.properties.title, "required"), false);
+  assert.equal(Object.hasOwn(compiledTool.parameters.properties.handoffFile, "required"), false);
+
+  assert.equal(compiledTool.output.schema.type, "object");
+  assert.equal(compiledTool.output.schema.additionalProperties, false);
+  assert.deepEqual(compiledTool.output.schema.required, ["status", "message"]);
+  assert.equal(Object.hasOwn(compiledTool.output.schema.properties.status, "required"), false);
+  assert.equal(Object.hasOwn(compiledTool.output.schema.properties.message, "required"), false);
+  assert.deepEqual(compiledTool.output.schema.properties.conflicts.items.required, [
+    "sessionId",
+    "title",
+    "status"
+  ]);
+  assert.equal(
+    Object.hasOwn(compiledTool.output.schema.properties.conflicts.items.properties.sessionId, "required"),
+    false
+  );
+
+  // 4. Negative compiler tests rejecting invalid DSL specs
+  assert.throws(() =>
+    handoffPlugin.compileParameterSchemaSpec({
+      type: "object",
+      required: ["title"],
+      properties: { title: { type: "string" } }
+    })
+  );
+  assert.throws(() =>
+    handoffPlugin.compileValueSchemaSpec({
+      type: "object",
+      additionalProperties: false,
+      required: ["status"],
+      properties: { status: { type: "string" } }
+    })
+  );
+  assert.throws(() =>
+    handoffPlugin.compileParameterSchemaSpec({
+      title: { type: "string", required: false }
+    })
+  );
+  assert.throws(() =>
+    handoffPlugin.compileValueSchemaSpec({
+      type: "object",
+      properties: {}
+    })
+  );
+  assert.throws(() =>
+    handoffPlugin.compileValueSchemaSpec({
+      type: "string",
+      enum: [{}]
+    })
+  );
+  assert.throws(() =>
+    handoffPlugin.compileValueSchemaSpec({
+      type: "integer",
+      const: 1.5
+    })
+  );
+  assert.throws(() =>
+    handoffPlugin.compileValueSchemaSpec({
+      type: "string",
+      enum: ["a"],
+      const: "b"
+    })
+  );
+
+  env.ctx.emit("dispose");
+});
+
+test("strict Cordis Proxy without uiWorkspace/logger does not throw on first call and avoids duplicate creation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-strict-proxy-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Strict Cordis Proxy\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const curSess = { id: "sess-strict", title: "严格代理原窗口", header: { cwd: dir } };
+    const curAgent = { id: "sess-strict", status: "running", session: curSess };
+
+    const env = createMockDshEnv({
+      workspaces: [{ id: "ws-strict", path: dir, sessionIds: ["sess-strict"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess],
+      withUiWorkspace: false,
+      strictProxy: true,
+      followupRejects: true
+    });
+
+    await handoffPlugin.apply(env.ctx, { lineageFile });
+    const tool = env.registeredTools[0];
+
+    const res = await tool.execute(
+      { title: "严格代理新窗口", handoffFile },
+      { agent: curAgent }
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(res.status, "ok");
+    assertMatchesOutputSchema(tool.output.schema, res);
+    assert.equal(res.uiOpened, false);
+    assert.equal(res.pinned, true);
+    assert.equal(res.unpinnedCurrent, true);
+    assert.equal(res.archiveScheduled, false);
+    assert.equal(env.createdCalls.length, 1);
+    assert.deepEqual(env.unpinnedIds, ["sess-strict"]);
+
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unpinCurrent: false skips unpinSession and unpinSession errors degrade gracefully", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-unpin-opt-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Unpin options\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const curSess = { id: "sess-opt", header: { cwd: dir } };
+    const curAgent = { id: "sess-opt", status: "running", session: curSess };
+
+    const envOptOut = createMockDshEnv({
+      workspaces: [{ id: "ws-opt", path: dir, sessionIds: ["sess-opt"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess]
+    });
+    await handoffPlugin.apply(envOptOut.ctx, { lineageFile });
+    const resOptOut = await envOptOut.registeredTools[0].execute(
+      { title: "保留旧置顶", handoffFile, unpinCurrent: false },
+      { agent: curAgent }
+    );
+    assert.equal(resOptOut.status, "ok");
+    assert.equal(resOptOut.unpinnedCurrent, false);
+    assert.deepEqual(envOptOut.unpinnedIds, []);
+    envOptOut.ctx.emit("dispose");
+
+    const envThrows = createMockDshEnv({
+      workspaces: [{ id: "ws-err", path: dir, sessionIds: ["sess-opt"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess],
+      unpinThrows: true
+    });
+    await handoffPlugin.apply(envThrows.ctx, { lineageFile });
+    const resThrows = await envThrows.registeredTools[0].execute(
+      { title: "取消置顶容错", handoffFile },
+      { agent: curAgent }
+    );
+    assert.equal(resThrows.status, "ok");
+    assert.equal(resThrows.unpinnedCurrent, false);
+    assert.equal(resThrows.pinned, true);
+    assert.deepEqual(envThrows.unpinAttemptIds, ["sess-opt"]);
+    envThrows.ctx.emit("dispose");
+
+    const envReturnsFalse = createMockDshEnv({
+      workspaces: [{ id: "ws-ret-false", path: dir, sessionIds: ["sess-opt"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess],
+      unpinReturnsFalse: true
+    });
+    await handoffPlugin.apply(envReturnsFalse.ctx, { lineageFile });
+    const resReturnsFalse = await envReturnsFalse.registeredTools[0].execute(
+      { title: "取消置顶返回false", handoffFile },
+      { agent: curAgent }
+    );
+    assert.equal(resReturnsFalse.status, "ok");
+    assert.equal(resReturnsFalse.unpinnedCurrent, false);
+    assert.deepEqual(envReturnsFalse.unpinAttemptIds, ["sess-opt"]);
+    assert.deepEqual(envReturnsFalse.unpinnedIds, []);
+    envReturnsFalse.ctx.emit("dispose");
+
+    const envMissingMethod = createMockDshEnv({
+      workspaces: [{ id: "ws-no-unpin", path: dir, sessionIds: ["sess-opt"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess],
+      withUnpinSession: false
+    });
+    await handoffPlugin.apply(envMissingMethod.ctx, { lineageFile });
+    const resMissingMethod = await envMissingMethod.registeredTools[0].execute(
+      { title: "无取消置顶接口", handoffFile },
+      { agent: curAgent }
+    );
+    assert.equal(resMissingMethod.status, "ok");
+    assert.equal(resMissingMethod.unpinnedCurrent, false);
+    assert.equal(resMissingMethod.pinned, true);
+    envMissingMethod.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("post-creation failures (attachSession/rename/pinSession getter/sessions.get/createUserMessage) still return ok with newSessionId to prevent duplicate creation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-post-fail-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Post-create faults\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const curSess = { id: "sess-post", header: { cwd: dir } };
+    const curAgent = { id: "sess-post", status: "running", session: curSess };
+    const env = createMockDshEnv({
+      workspaces: [{ id: "ws-post", path: dir, sessionIds: ["sess-post"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess],
+      withUiWorkspace: false
+    });
+
+    const ws = env.ctx.get("workspaceRegistry").get("ws-post");
+    ws.attachSession = async () => {
+      throw new Error("attach fail");
+    };
+    const wsReg = env.ctx.get("workspaceRegistry");
+    Object.defineProperty(wsReg, "pinSession", {
+      get() {
+        throw new Error("pin getter fail");
+      },
+      configurable: true
+    });
+    env.ctx.get("sessionTitle").rename = async () => {
+      throw new Error("rename fail");
+    };
+    let sessionsGetCalls = 0;
+    env.ctx.get("sessions").get = () => {
+      sessionsGetCalls++;
+      throw new Error("sessions.get fail");
+    };
+
+    await handoffPlugin.apply(env.ctx, {
+      lineageFile,
+      createUserMessage() {
+        throw new Error("createUserMessage fail");
+      }
+    });
+
+    const tool = env.registeredTools[0];
+    // Pass { sessionId, cwd } without agent/session so sessions.get is genuinely invoked
+    const res = await tool.execute(
+      { title: "创建后容错窗口", handoffFile },
+      { sessionId: "sess-post", cwd: dir }
+    );
+
+    assert.equal(res.status, "ok");
+    assertMatchesOutputSchema(tool.output.schema, res);
+    assert.equal(res.newSessionId, "new-sess-1");
+    assert.equal(res.pinned, false);
+    assert.equal(res.prewarmed, false);
+    assert.equal(res.unpinnedCurrent, true);
+    assert.equal(env.createdCalls.length, 1);
+    assert.ok(sessionsGetCalls > 0, "sessions.get should be exercised when agent.session is absent");
+    assert.ok(res.message.includes("附属操作告警"));
+    assert.ok(res.message.includes("attach fail"));
+    assert.ok(res.message.includes("rename fail"));
+    assert.ok(res.message.includes("pin getter fail"));
+    assert.ok(res.message.includes("左侧边栏可见性暂未确认"));
+    assert.equal(res.message.includes("可在左侧边栏工作区列表找到"), false);
+
+    // Verify assertMatchesOutputSchema rejects wrong field types/enums
+    assert.throws(() =>
+      assertMatchesOutputSchema(tool.output.schema, { status: "bogus", message: "bad" })
+    );
+    assert.throws(() =>
+      assertMatchesOutputSchema(tool.output.schema, { status: "ok", pinned: "true", message: "bad" })
+    );
 
     env.ctx.emit("dispose");
   } finally {

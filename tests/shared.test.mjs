@@ -8,6 +8,7 @@ import { readJsonSafe, stripBom, withFileLock, writeJsonAtomic } from "../src/sh
 import { isWithinSafeDir, resolveTargetPath } from "../src/shared/path-safety.js";
 import {
   extractMessageText,
+  getOptionalService,
   isGenuineHumanMessage,
   isSubagentSession,
   resolveRootSessionId,
@@ -137,9 +138,68 @@ test("session-utils detects subagents, walks root lineage safely, and filters no
   sessionsMap.set("cyc-b", cycB);
   assert.ok(resolveRootSessionId(ctx, cycA));
 
-  assert.equal(isGenuineHumanMessage({ type: "user/message", data: { content: [{ type: "text", text: "开工" }] } }), true);
-  assert.equal(isGenuineHumanMessage({ type: "user/message", data: { source: { kind: "compact-checkpoint" } } }), false);
-  assert.equal(isGenuineHumanMessage({ type: "user/message", data: { source: { kind: "spine-checkpoint" } } }), false);
-  assert.equal(isGenuineHumanMessage({ type: "user/message", data: { source: { form: "notice" } } }), false);
+  assert.equal(
+    isGenuineHumanMessage({
+      type: "user/message",
+      data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+    }),
+    true
+  );
+  assert.equal(isGenuineHumanMessage({ type: "user/message", data: { content: [{ type: "text", text: "开工" }] } }), false);
+  for (const kind of [
+    "compact-checkpoint",
+    "spine-checkpoint",
+    "agent-instructions",
+    "runtime-context",
+    "skill-catalog",
+    "time-context",
+    "session-handoff"
+  ]) {
+    assert.equal(isGenuineHumanMessage({ type: "user/message", data: { source: { kind } } }), false);
+  }
+  assert.equal(
+    isGenuineHumanMessage({ type: "user/message", data: { source: { kind: "user", form: "notice" } } }),
+    false
+  );
   assert.equal(extractMessageText({ type: "user/message", data: { content: [{ type: "text", text: "你好" }] } }), "你好");
+});
+
+test("getOptionalService safely handles ctx.get, direct fallback, and strict Cordis Proxy", () => {
+  assert.equal(getOptionalService(null, "sessions"), undefined);
+  assert.equal(getOptionalService({}, ""), undefined);
+
+  const mockDirect = { directProp: { ok: 1 }, get: () => undefined };
+  assert.deepEqual(getOptionalService(mockDirect, "directProp"), { ok: 1 });
+
+  const svcFromGet = { id: "from-get" };
+  const strictProxy = new Proxy(
+    {
+      get(name) {
+        return name === "sessions" ? svcFromGet : undefined;
+      }
+    },
+    {
+      get(target, prop, receiver) {
+        if (prop === "get") return Reflect.get(target, prop, receiver);
+        throw new Error(`cannot get property "${String(prop)}" without inject`);
+      }
+    }
+  );
+
+  assert.equal(getOptionalService(strictProxy, "sessions"), svcFromGet);
+  assert.equal(getOptionalService(strictProxy, "uiWorkspace"), undefined);
+
+  const throwGetProxy = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        throw new Error(`cannot get property "${String(prop)}" without inject`);
+      }
+    }
+  );
+  assert.equal(getOptionalService(throwGetProxy, "sessions"), undefined);
+
+  const childSess = { id: "child-strict", header: { origin: "subagent", parentSession: "root-strict" } };
+  assert.equal(isSubagentSession(strictProxy, childSess), true);
+  assert.equal(resolveRootSessionId(strictProxy, childSess), "root-strict");
 });

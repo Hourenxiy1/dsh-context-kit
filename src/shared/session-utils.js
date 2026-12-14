@@ -7,6 +7,32 @@ const LIVE_COMPACT_KIND = "spine-checkpoint";
 const MAX_PARENT_HOPS = 16;
 
 /**
+ * Safely read an optional Cordis service (or context property) without triggering
+ * strict Proxy `cannot get property "<name>" without inject` errors.
+ * Prefers `ctx.get(serviceName)` and falls back to guarded `ctx[serviceName]` for test mocks.
+ * @param {any} ctx
+ * @param {string} serviceName
+ * @returns {any}
+ */
+export function getOptionalService(ctx, serviceName) {
+  if (!ctx || (typeof ctx !== "object" && typeof ctx !== "function")) return undefined;
+  if (typeof serviceName !== "string" || serviceName.length === 0) return undefined;
+  try {
+    if (typeof ctx.get === "function") {
+      const svc = ctx.get(serviceName);
+      if (svc !== undefined) return svc;
+    }
+  } catch {
+    // Fall through to guarded property access.
+  }
+  try {
+    return ctx[serviceName];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Sanitize a session ID for safe filename usage.
  * @param {string | undefined | null} sessionId
  * @returns {string}
@@ -30,7 +56,7 @@ export function isSubagentSession(ctx, session, agent) {
   const parentId = header?.parentSession;
   if (typeof parentId === "string" && parentId.length > 0) return true;
 
-  const agentsSvc = ctx?.get?.("agents") ?? ctx?.agents;
+  const agentsSvc = getOptionalService(ctx, "agents");
   if (agentsSvc && typeof agentsSvc.isOwnedBy === "function" && agent?.id && typeof parentId === "string") {
     const parentAgent = agentsSvc.get?.(parentId);
     if (parentAgent && agentsSvc.isOwnedBy(agent.id, parentAgent)) return true;
@@ -51,8 +77,8 @@ export function resolveRootSessionId(ctx, session, agent) {
   if (typeof curId !== "string" || curId.length === 0) return undefined;
 
   const visited = new Set([curId]);
-  const sessionsSvc = ctx?.get?.("sessions") ?? ctx?.sessions;
-  const agentsSvc = ctx?.get?.("agents") ?? ctx?.agents;
+  const sessionsSvc = getOptionalService(ctx, "sessions");
+  const agentsSvc = getOptionalService(ctx, "agents");
 
   for (let hop = 0; hop < MAX_PARENT_HOPS; hop++) {
     const parentId = curSession?.header?.parentSession;
@@ -73,15 +99,17 @@ export function resolveRootSessionId(ctx, session, agent) {
 }
 
 /**
- * Distinguish genuine human user messages from compaction checkpoints and plugin-injected notices.
+ * Distinguish genuine human user messages (`source.kind === "user"`) from
+ * system/agent instructions, runtime snapshots, compaction checkpoints, and plugin notices.
  * @param {any} event
  * @returns {boolean}
  */
 export function isGenuineHumanMessage(event) {
   if (!event || event.type !== "user/message") return false;
   const src = event.data?.source;
-  if (src?.kind === OFFICIAL_COMPACT_KIND || src?.kind === LIVE_COMPACT_KIND) return false;
-  if (src?.form === "notice") return false;
+  if (!src || typeof src !== "object") return false;
+  if (src.kind !== "user") return false;
+  if (src.form === "notice") return false;
   return true;
 }
 
@@ -123,6 +151,18 @@ export async function loadDshLlmOptional() {
 export async function loadDshToolsOptional() {
   try {
     return await import("@deepseek-ai/dsh-tools");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Load `@deepseek-ai/dsh-agent` if running inside DSH, or return null in standalone Node tests.
+ * @returns {Promise<any | null>}
+ */
+export async function loadDshAgentOptional() {
+  try {
+    return await import("@deepseek-ai/dsh-agent");
   } catch {
     return null;
   }
