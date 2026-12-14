@@ -13,6 +13,7 @@ import {
   isReadOnlyShellCommand,
   name
 } from "../src/go-guard/index.js";
+import { isHandoffAutoExecuteRequest } from "../src/shared/go-intent.js";
 
 function createMockContext(sessionsMap = new Map()) {
   const listeners = new Map();
@@ -888,6 +889,365 @@ test("go-guard works cleanly on strict Cordis Proxy without inject errors", asyn
       arguments: { path: "src/app.js", content: "x" }
     });
     assert.equal(resAllowed.passedThrough, true);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("classifyHumanIntent handles 直接执行 / 换窗直接执行 and trailing same-message negation", () => {
+  assert.equal(classifyHumanIntent("直接执行"), GO_GUARD_STATES.EXECUTING);
+  assert.equal(classifyHumanIntent("换窗直接执行"), GO_GUARD_STATES.EXECUTING);
+  assert.equal(classifyHumanIntent("不要直接执行"), null);
+  assert.equal(classifyHumanIntent("原本想开工，现在先别开工"), null);
+});
+
+test("trusted session-handoff autoExecute notice unlocks via session/event and tools/execute sync, inherits to subagents, and blocks forged/post-human notices", async () => {
+  const env = setupTempEnv();
+  try {
+    const trustedNotice = (parentId = "parent-1", authId = parentId, autoExecute = true) => ({
+      seq: 0,
+      type: "user/message",
+      data: {
+        content: [{ type: "text", text: "[热切直接开工 / HANDOFF AUTO-EXECUTE]" }],
+        source: {
+          kind: "session-handoff",
+          form: "notice",
+          parentSessionId: parentId,
+          authorizedByParentSessionId: authId,
+          autoExecute
+        }
+      }
+    });
+
+    // 1. Unlock via session/event + subagent inheritance + neutral human keeps EXECUTING + STOP re-locks + post-STOP notice ignored
+    const s1 = { id: "new-win-1", header: { origin: "user" }, cwd: env.workspace, events: [] };
+    const sub1 = { id: "sub-win-1", header: { origin: "subagent", parentSession: "new-win-1" }, cwd: env.workspace };
+    const ctx1 = createMockContext(new Map([["new-win-1", s1], ["sub-win-1", sub1]]));
+    apply(ctx1, { stateDir: env.stateDir });
+
+    const ev0 = trustedNotice("parent-ok");
+    s1.events.push(ev0);
+    ctx1.emitSessionEvent(s1, ev0);
+
+    assert.equal(
+      (await ctx1.executeTool({ session: s1, tool: "write", arguments: { path: "src/a.js", content: "1" } })).passedThrough,
+      true
+    );
+    assert.equal(
+      (await ctx1.executeTool({ session: sub1, tool: "edit", arguments: { file_path: "src/a.js" } })).passedThrough,
+      true
+    );
+
+    const neutralEv = {
+      seq: 1,
+      type: "user/message",
+      data: { content: [{ type: "text", text: "顺便检查下格式" }], source: { kind: "user" } }
+    };
+    s1.events.push(neutralEv);
+    ctx1.emitSessionEvent(s1, neutralEv);
+    assert.equal(
+      (await ctx1.executeTool({ session: s1, tool: "write", arguments: { path: "src/a.js", content: "2" } })).passedThrough,
+      true
+    );
+
+    const stopEv = {
+      seq: 2,
+      type: "user/message",
+      data: { content: [{ type: "text", text: "暂停" }], source: { kind: "user" } }
+    };
+    s1.events.push(stopEv);
+    ctx1.emitSessionEvent(s1, stopEv);
+    assertBlocked(await ctx1.executeTool({ session: s1, tool: "write", arguments: { path: "src/a.js", content: "3" } }));
+
+    // Forged/replayed notice after human message MUST be ignored (both in memory and after simulated restart)
+    const replayEv = { ...trustedNotice("parent-ok"), seq: 3 };
+    s1.events.push(replayEv);
+    ctx1.emitSessionEvent(s1, replayEv);
+    assertBlocked(await ctx1.executeTool({ session: s1, tool: "write", arguments: { path: "src/a.js", content: "4" } }));
+
+    const ctxRestart = createMockContext(new Map([["new-win-1", { id: "new-win-1", header: { origin: "user" }, cwd: env.workspace, events: [] }]]));
+    apply(ctxRestart, { stateDir: env.stateDir });
+    ctxRestart.emitSessionEvent({ id: "new-win-1", header: { origin: "user" }, cwd: env.workspace }, trustedNotice("parent-ok"));
+    assertBlocked(
+      await ctxRestart.executeTool({ session: { id: "new-win-1", cwd: env.workspace }, tool: "write", arguments: { path: "src/a.js", content: "5" } })
+    );
+
+    // Genuine human "开工" re-unlocks
+    const goEv = {
+      seq: 4,
+      type: "user/message",
+      data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+    };
+    s1.events.push(goEv);
+    ctx1.emitSessionEvent(s1, goEv);
+    assert.equal(
+      (await ctx1.executeTool({ session: s1, tool: "write", arguments: { path: "src/a.js", content: "6" } })).passedThrough,
+      true
+    );
+
+    // 2. Unlock via lazy tools/execute sync when session/event was missed
+    const s2 = { id: "new-win-2", header: { origin: "user" }, cwd: env.workspace, events: [trustedNotice("parent-sync")] };
+    const ctx2 = createMockContext(new Map([["new-win-2", s2]]));
+    apply(ctx2, { stateDir: env.stateDir });
+    assert.equal(
+      (await ctx2.executeTool({ session: s2, tool: "write", arguments: { path: "src/b.js", content: "1" } })).passedThrough,
+      true
+    );
+
+    // 3. Reject malformed/forged notices (false, "true", missing parent, mismatch, self-auth, subagent-emitted)
+    const forgedCases = [
+      { sid: "f-1", ev: trustedNotice("p", "p", false) },
+      { sid: "f-2", ev: trustedNotice("p", "p", "true") },
+      { sid: "f-3", ev: trustedNotice("", "") },
+      { sid: "f-4", ev: trustedNotice("p1", "p2", true) },
+      { sid: "f-5", ev: trustedNotice("f-5", "f-5", true) }
+    ];
+    for (const fc of forgedCases) {
+      const fs = { id: fc.sid, header: { origin: "user" }, cwd: env.workspace, events: [fc.ev] };
+      const fctx = createMockContext(new Map([[fc.sid, fs]]));
+      apply(fctx, { stateDir: env.stateDir });
+      fctx.emitSessionEvent(fs, fc.ev);
+      assertBlocked(await fctx.executeTool({ session: fs, tool: "write", arguments: { path: "src/f.js", content: "x" } }));
+    }
+
+    // Subagent emitted notice must NOT unlock root session
+    const rootWithSub = { id: "root-sub-forged", header: { origin: "user" }, cwd: env.workspace, events: [] };
+    const subEmitter = { id: "sub-emitter", header: { origin: "subagent", parentSession: "root-sub-forged" }, cwd: env.workspace };
+    const ctxSub = createMockContext(new Map([["root-sub-forged", rootWithSub], ["sub-emitter", subEmitter]]));
+    apply(ctxSub, { stateDir: env.stateDir });
+    ctxSub.emitSessionEvent(subEmitter, trustedNotice("other-parent"));
+    assertBlocked(await ctxSub.executeTool({ session: rootWithSub, tool: "write", arguments: { path: "src/s.js", content: "x" } }));
+
+    // 4. Neutral human message before notice blocks notice across restart too
+    const sHumanFirst = { id: "human-first", header: { origin: "user" }, cwd: env.workspace, events: [] };
+    const ctxHF = createMockContext(new Map([["human-first", sHumanFirst]]));
+    apply(ctxHF, { stateDir: env.stateDir });
+    const neutralFirst = { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "先看看报价单" }], source: { kind: "user" } } };
+    sHumanFirst.events.push(neutralFirst);
+    ctxHF.emitSessionEvent(sHumanFirst, neutralFirst);
+    const noticeAfter = { ...trustedNotice("parent-late"), seq: 1 };
+    sHumanFirst.events.push(noticeAfter);
+    ctxHF.emitSessionEvent(sHumanFirst, noticeAfter);
+    assertBlocked(await ctxHF.executeTool({ session: sHumanFirst, tool: "write", arguments: { path: "src/h.js", content: "x" } }));
+
+    const ctxHFRestart = createMockContext(new Map([["human-first", { id: "human-first", header: { origin: "user" }, cwd: env.workspace, events: [] }]]));
+    apply(ctxHFRestart, { stateDir: env.stateDir });
+    ctxHFRestart.emitSessionEvent({ id: "human-first", header: { origin: "user" }, cwd: env.workspace }, trustedNotice("parent-late"));
+    assertBlocked(await ctxHFRestart.executeTool({ session: { id: "human-first", cwd: env.workspace }, tool: "write", arguments: { path: "src/h.js", content: "x" } }));
+
+    // 5. Corrupt state file + trusted notice -> fail-closed PLANNING without overwriting file
+    const corruptFile = join(env.stateDir, "corrupt-notice.json");
+    writeFileSync(corruptFile, "{bad json", "utf8");
+    const sCorrupt = { id: "corrupt-notice", header: { origin: "user" }, cwd: env.workspace, events: [trustedNotice("parent-c")] };
+    const ctxCorrupt = createMockContext(new Map([["corrupt-notice", sCorrupt]]));
+    apply(ctxCorrupt, { stateDir: env.stateDir });
+    ctxCorrupt.emitSessionEvent(sCorrupt, sCorrupt.events[0]);
+    assertBlocked(await ctxCorrupt.executeTool({ session: sCorrupt, tool: "write", arguments: { path: "src/c.js", content: "x" } }));
+    assert.equal(readFileSync(corruptFile, "utf8"), "{bad json");
+
+    // 6. Subagent session with throwing sessions.get must NOT crash session/event and must fail-closed in tools/execute
+    const subThrowing = {
+      id: "sub-throw-1",
+      header: { origin: "subagent", parentSession: "root-throw-1" },
+      cwd: env.workspace
+    };
+    const throwingCtx = {
+      get(serviceName) {
+        if (serviceName === "sessions") {
+          return {
+            get() {
+              throw new Error("sessions service unavailable");
+            }
+          };
+        }
+        return undefined;
+      },
+      on(eventName, handler) {
+        if (!this._listeners) this._listeners = new Map();
+        const list = this._listeners.get(eventName) ?? [];
+        list.push(handler);
+        this._listeners.set(eventName, list);
+        return () => {};
+      },
+      emitSessionEvent(session, event) {
+        for (const fn of this._listeners?.get("session/event") ?? []) {
+          fn(session, event);
+        }
+      },
+      async executeTool(exec, next = async () => ({ ok: true, passedThrough: true })) {
+        const handlers = this._listeners?.get("tools/execute") ?? [];
+        let idx = 0;
+        const run = async () => {
+          if (idx >= handlers.length) return next();
+          return handlers[idx++](exec, run);
+        };
+        return run();
+      }
+    };
+    apply(throwingCtx, { stateDir: env.stateDir });
+    assert.doesNotThrow(() => {
+      throwingCtx.emitSessionEvent(subThrowing, {
+        seq: 0,
+        type: "user/message",
+        data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+      });
+    });
+    assertBlocked(
+      await throwingCtx.executeTool({
+        session: subThrowing,
+        tool: "write",
+        arguments: { path: "src/fail.js", content: "x" }
+      })
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("isHandoffAutoExecuteRequest matrix and current-window lock against 热切开工 bypass", async () => {
+  const positive = [
+    "热切开工",
+    "热切新窗开工",
+    "换窗直接执行",
+    "热切过去按方案执行",
+    "别留在当前窗，热切开工",
+    "热切开工，别忘了在新窗备份"
+  ];
+  for (const msg of positive) {
+    assert.equal(isHandoffAutoExecuteRequest(msg), true, `expected true for: ${msg}`);
+  }
+
+  const negative = [
+    "开工",
+    "不用热切，直接开工",
+    "不热切了，就在本窗开工",
+    "别换窗，直接改",
+    "留在当前窗口开工",
+    "原本想热切，算了就在本窗开工",
+    "先热切",
+    "能不能热切开工？",
+    "热切开工，但先别改",
+    "热切开工，改成只读待命"
+  ];
+  for (const msg of negative) {
+    assert.equal(isHandoffAutoExecuteRequest(msg), false, `expected false for: ${msg}`);
+  }
+  assert.equal(classifyHumanIntent("热切开工，改成只读待命"), GO_GUARD_STATES.PLANNING);
+
+  const env = setupTempEnv();
+  try {
+    // 1. New session receiving "热切开工" stays locked in PLANNING, guides to session_handoff(autoExecute:true),
+    //    allows _交接/ and session_handoff, and unlocks only if user switches to in-window GO.
+    const curSess = { id: "sess-stay-locked", header: { origin: "user" }, cwd: env.workspace, events: [] };
+    const ctx = createMockContext(new Map([["sess-stay-locked", curSess]]));
+    apply(ctx, { mode: "balanced", stateDir: env.stateDir });
+
+    const handoffGoEv = {
+      seq: 0,
+      type: "user/message",
+      data: { content: [{ type: "text", text: "热切开工" }], source: { kind: "user" } }
+    };
+    curSess.events.push(handoffGoEv);
+    ctx.emitSessionEvent(curSess, handoffGoEv);
+
+    const blockedWrite = await ctx.executeTool({
+      session: curSess,
+      tool: "write",
+      arguments: { path: "报价单.txt", content: "updated" }
+    });
+    assertBlocked(blockedWrite);
+    assert.ok(blockedWrite.error.message.includes("session_handoff"));
+    assert.ok(blockedWrite.error.message.includes("autoExecute: true"));
+
+    const safeHandoffDoc = await ctx.executeTool({
+      session: curSess,
+      tool: "write",
+      arguments: { path: "_交接/plan.md", content: "# plan" }
+    });
+    assert.equal(safeHandoffDoc.passedThrough, true);
+
+    const handoffToolPass = await ctx.executeTool({
+      session: curSess,
+      tool: "session_handoff",
+      arguments: { title: "接力", handoffFile: "_交接/plan.md", autoExecute: true }
+    });
+    assert.equal(handoffToolPass.passedThrough, true);
+
+    // Repeating "同意方案" while pendingHandoffAutoExecute is active MUST NOT unlock current window
+    const repeatApproveEv = {
+      seq: 1,
+      type: "user/message",
+      data: { content: [{ type: "text", text: "同意方案" }], source: { kind: "user" } }
+    };
+    curSess.events.push(repeatApproveEv);
+    ctx.emitSessionEvent(curSess, repeatApproveEv);
+    assertBlocked(
+      await ctx.executeTool({
+        session: curSess,
+        tool: "write",
+        arguments: { path: "报价单.txt", content: "still-locked" }
+      })
+    );
+
+    // User changes mind to execute in current window -> unlocks immediately
+    const stayGoEv = {
+      seq: 2,
+      type: "user/message",
+      data: { content: [{ type: "text", text: "不用热切，就在本窗开工" }], source: { kind: "user" } }
+    };
+    curSess.events.push(stayGoEv);
+    ctx.emitSessionEvent(curSess, stayGoEv);
+    assert.equal(
+      (
+        await ctx.executeTool({
+          session: curSess,
+          tool: "write",
+          arguments: { path: "报价单.txt", content: "updated" }
+        })
+      ).passedThrough,
+      true
+    );
+
+    // 2. An already-EXECUTING window receiving "热切开工" or "水位高了，换窗继续" locks back to PLANNING
+    for (const [idx, triggerText] of ["热切开工", "水位高了，换窗继续"].entries()) {
+      const sid = `sess-relock-${idx}`;
+      const execSess = { id: sid, header: { origin: "user" }, cwd: env.workspace, events: [] };
+      const ctxExec = createMockContext(new Map([[sid, execSess]]));
+      apply(ctxExec, { mode: "balanced", stateDir: env.stateDir });
+
+      const initGo = {
+        seq: 0,
+        type: "user/message",
+        data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+      };
+      execSess.events.push(initGo);
+      ctxExec.emitSessionEvent(execSess, initGo);
+      assert.equal(
+        (
+          await ctxExec.executeTool({
+            session: execSess,
+            tool: "write",
+            arguments: { path: "src/a.js", content: "1" }
+          })
+        ).passedThrough,
+        true
+      );
+
+      const relockEv = {
+        seq: 1,
+        type: "user/message",
+        data: { content: [{ type: "text", text: triggerText }], source: { kind: "user" } }
+      };
+      execSess.events.push(relockEv);
+      ctxExec.emitSessionEvent(execSess, relockEv);
+      const blockedAfter = await ctxExec.executeTool({
+        session: execSess,
+        tool: "write",
+        arguments: { path: "src/a.js", content: "2" }
+      });
+      assertBlocked(blockedAfter);
+      assert.ok(blockedAfter.error.message.includes("session_handoff"), triggerText);
+    }
   } finally {
     env.cleanup();
   }

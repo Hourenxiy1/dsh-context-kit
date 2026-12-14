@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-kit",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Context monitoring, safe handoff & cross-workspace dispatch, and pre-write go-guard plugin bundle for DeepSeek Harness (DSH).",
   "license": "MIT",
   "author": "Hourenxiy1",
@@ -8,6 +8,7 @@
   "main": "./src/index.js",
   "exports": {
     ".": "./src/index.js",
+    "./client": "./src/client/index.js",
     "./context-monitor": "./src/context-monitor/index.js",
     "./handoff": "./src/handoff/index.js",
     "./go-guard": "./src/go-guard/index.js",
@@ -38,17 +39,31 @@
     "@deepseek-ai/dsh-agent": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
-    "@deepseek-ai/schemastery": ">=3.18.0 <4"
+    "@deepseek-ai/schemastery": ">=3.18.0 <4",
+    "react": ">=18"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-agent": { "optional": true },
     "@deepseek-ai/dsh-llm": { "optional": true },
     "@deepseek-ai/dsh-tools": { "optional": true },
-    "@deepseek-ai/schemastery": { "optional": true }
+    "@deepseek-ai/schemastery": { "optional": true },
+    "react": { "optional": true }
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
     }
   },
   "scripts": {

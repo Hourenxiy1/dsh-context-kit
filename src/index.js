@@ -5,6 +5,7 @@
  * - dsh-context-kit/handoff
  * - dsh-context-kit/go-guard
  */
+export const name = "dsh-context-kit";
 export const bundleName = "dsh-context-kit";
 export const plugins = [
   "dsh-context-kit/context-monitor",

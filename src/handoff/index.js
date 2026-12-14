@@ -4,22 +4,263 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 import { readJsonSafe, stripBom, withFileLock, writeJsonAtomic } from "../shared/atomic-fs.js";
+import {
+  EVENT_READ_ERROR,
+  GO_GUARD_STATES,
+  classifyHumanIntent,
+  hasExplicitStayInCurrentWindow,
+  hasPositiveHandoffTrigger,
+  isHandoffAutoExecuteRequest,
+  isHandoffContinuationMessage,
+  isTrustedHandoffAutoExecuteEvent,
+  readSessionEvents
+} from "../shared/go-intent.js";
 import { normalizeForCompare } from "../shared/path-safety.js";
 import {
+  extractMessageText,
   fallbackCreateUserMessage,
   getOptionalService,
+  isGenuineHumanMessage,
   loadDshAgentOptional,
   loadDshLlmOptional,
   loadDshToolsOptional,
-  loadSchemasteryOptional
+  loadSchemasteryOptional,
+  resolveRootSessionId
 } from "../shared/session-utils.js";
 
 const MAX_ANCESTORS = 50;
+const MAX_HANDOFF_CHILDREN = 30;
+const EMPTY_HANDOFF_CHILDREN = Object.freeze([]);
 const DEFAULT_ARCHIVE_FALLBACK_MS = 3000;
 const MAX_FALLBACK_POLLS = 10;
 
 export const name = "session-handoff";
 export const inject = ["tools", "agents"];
+
+/**
+ * Validate and normalize a persisted/wire handoff parent projection value.
+ * Accepts `null` or `{ parentSessionId, parentTitle?, handoffFile?, mode? }`.
+ * @param {unknown} value
+ * @returns {{ parentSessionId: string, parentTitle?: string, handoffFile?: string, mode?: "handoff" | "dispatch" } | null}
+ */
+export function parseHandoffParentRecord(value) {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("handoffParent projection value must be null or a plain object");
+  }
+  const rawParentId = value.parentSessionId;
+  if (typeof rawParentId !== "string" || rawParentId.trim().length === 0) {
+    throw new Error("handoffParent.parentSessionId must be a non-empty string");
+  }
+  const out = { parentSessionId: rawParentId.trim() };
+  if (value.parentTitle !== undefined) {
+    if (typeof value.parentTitle !== "string") {
+      throw new Error("handoffParent.parentTitle must be a string when present");
+    }
+    const trimmedTitle = value.parentTitle.trim();
+    if (trimmedTitle.length > 0) {
+      out.parentTitle = trimmedTitle;
+    }
+  }
+  if (value.handoffFile !== undefined) {
+    if (typeof value.handoffFile !== "string") {
+      throw new Error("handoffParent.handoffFile must be a string when present");
+    }
+    const trimmedFile = value.handoffFile.trim();
+    if (trimmedFile.length > 0) {
+      out.handoffFile = trimmedFile;
+    }
+  }
+  if (value.mode !== undefined) {
+    if (value.mode !== "handoff" && value.mode !== "dispatch") {
+      throw new Error("handoffParent.mode must be 'handoff' or 'dispatch' when present");
+    }
+    out.mode = value.mode;
+  }
+  return out;
+}
+
+const HANDOFF_PARENT_SCHEMA = {
+  parse: parseHandoffParentRecord
+};
+
+/**
+ * DSH session projection that extracts the parent session reference from the
+ * durable `user/message` prewarm notice (`source.kind === "session-handoff"`).
+ */
+export const HANDOFF_PARENT_PROJECTION = {
+  key: "handoffParent",
+  stateVersion: 1,
+  stateSchema: HANDOFF_PARENT_SCHEMA,
+  init: () => null,
+  apply(state, event) {
+    if (state !== null) return state;
+    if (!event || event.type !== "user/message") return state;
+    const src = event.data?.source;
+    if (!src || typeof src !== "object" || src.kind !== "session-handoff") return state;
+    if (typeof src.parentSessionId !== "string" || src.parentSessionId.trim().length === 0) {
+      return state;
+    }
+    const next = {
+      parentSessionId: src.parentSessionId.trim()
+    };
+    if (typeof src.parentTitle === "string" && src.parentTitle.trim().length > 0) {
+      next.parentTitle = src.parentTitle.trim();
+    }
+    if (typeof src.handoffFile === "string" && src.handoffFile.trim().length > 0) {
+      next.handoffFile = src.handoffFile.trim();
+    }
+    if (src.mode === "handoff" || src.mode === "dispatch") {
+      next.mode = src.mode;
+    }
+    return Object.freeze(next);
+  },
+  wire: {
+    viewSchema: HANDOFF_PARENT_SCHEMA,
+    view: (state) => state,
+    summary: true
+  }
+};
+
+/**
+ * Validate and normalize a persisted/wire handoff children projection value.
+ * Accepts an array of `{ sessionId, title?, mode?, time? }`, deduplicated by `sessionId`
+ * keeping the latest entry at the end and capped at MAX_HANDOFF_CHILDREN.
+ * @param {unknown} value
+ * @returns {Array<{ sessionId: string, title?: string, mode?: "handoff" | "dispatch", time?: number }>}
+ */
+export function parseHandoffChildrenRecord(value) {
+  if (!Array.isArray(value)) {
+    throw new Error("handoffChildren projection value must be an array");
+  }
+  /** @type {Array<{ sessionId: string, title?: string, mode?: "handoff" | "dispatch", time?: number } | null>} */
+  const deduped = [];
+  const seenIdx = new Map();
+
+  for (const item of value) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("handoffChildren entry must be a plain object");
+    }
+    if (typeof item.sessionId !== "string" || item.sessionId.trim().length === 0) {
+      throw new Error("handoffChildren[].sessionId must be a non-empty string");
+    }
+    /** @type {{ sessionId: string, title?: string, mode?: "handoff" | "dispatch", time?: number }} */
+    const out = { sessionId: item.sessionId.trim() };
+
+    if (item.title !== undefined) {
+      if (typeof item.title !== "string") {
+        throw new Error("handoffChildren[].title must be a string when present");
+      }
+      const trimmedTitle = item.title.trim();
+      if (trimmedTitle.length > 0) {
+        out.title = trimmedTitle;
+      }
+    }
+    if (item.mode !== undefined) {
+      if (item.mode !== "handoff" && item.mode !== "dispatch") {
+        throw new Error("handoffChildren[].mode must be 'handoff' or 'dispatch' when present");
+      }
+      out.mode = item.mode;
+    }
+    if (item.time !== undefined) {
+      if (typeof item.time !== "number" || !Number.isFinite(item.time) || item.time < 0) {
+        throw new Error("handoffChildren[].time must be a non-negative finite number when present");
+      }
+      out.time = item.time;
+    }
+
+    const prevIdx = seenIdx.get(out.sessionId);
+    if (prevIdx !== undefined) {
+      deduped[prevIdx] = null;
+    }
+    seenIdx.set(out.sessionId, deduped.length);
+    deduped.push(out);
+  }
+
+  const compacted = deduped.filter((entry) => entry !== null);
+  return compacted.length > MAX_HANDOFF_CHILDREN
+    ? compacted.slice(-MAX_HANDOFF_CHILDREN)
+    : compacted;
+}
+
+const HANDOFF_CHILDREN_SCHEMA = {
+  parse: parseHandoffChildrenRecord
+};
+
+/**
+ * DSH session projection that collects child sessions created from this session via
+ * `session_handoff` durable `tool/result` events (`meta.kind === "dsh-context-kit/handoff"`).
+ */
+export const HANDOFF_CHILDREN_PROJECTION = {
+  key: "handoffChildren",
+  stateVersion: 1,
+  stateSchema: HANDOFF_CHILDREN_SCHEMA,
+  init: () => EMPTY_HANDOFF_CHILDREN,
+  apply(state, event) {
+    const prevList = Array.isArray(state) ? state : EMPTY_HANDOFF_CHILDREN;
+    if (!event || event.type !== "tool/result") return state;
+    if (event.data?.message?.isError === true) return state;
+
+    const meta = event.data?.meta;
+    if (!meta || typeof meta !== "object" || Array.isArray(meta)) return state;
+    if (meta.kind !== "dsh-context-kit/handoff" || meta.status !== "ok") return state;
+
+    const newSessionId = typeof meta.newSessionId === "string" ? meta.newSessionId.trim() : "";
+    if (!newSessionId) return state;
+
+    const parentSessionId =
+      typeof meta.parentSessionId === "string" ? meta.parentSessionId.trim() : "";
+    if (parentSessionId && parentSessionId === newSessionId) return state;
+
+    const title =
+      typeof meta.title === "string" && meta.title.trim().length > 0
+        ? meta.title.trim()
+        : undefined;
+    const mode =
+      meta.mode === "handoff" || meta.mode === "dispatch"
+        ? meta.mode
+        : undefined;
+    const time =
+      typeof event.time === "number" && Number.isFinite(event.time) && event.time >= 0
+        ? event.time
+        : undefined;
+
+    const existingIdx = prevList.findIndex((item) => item && item.sessionId === newSessionId);
+    const existing = existingIdx >= 0 ? prevList[existingIdx] : null;
+    const nextTitle = title !== undefined ? title : existing?.title;
+    const nextMode = mode !== undefined ? mode : existing?.mode;
+    const nextTime = time !== undefined ? time : existing?.time;
+
+    if (
+      existing &&
+      existingIdx === prevList.length - 1 &&
+      existing.title === nextTitle &&
+      existing.mode === nextMode &&
+      existing.time === nextTime
+    ) {
+      return state;
+    }
+
+    const nextEntry = { sessionId: newSessionId };
+    if (nextTitle !== undefined) nextEntry.title = nextTitle;
+    if (nextMode !== undefined) nextEntry.mode = nextMode;
+    if (nextTime !== undefined) nextEntry.time = nextTime;
+
+    const filtered =
+      existingIdx >= 0 ? prevList.filter((_, idx) => idx !== existingIdx) : prevList.slice();
+    filtered.push(Object.freeze(nextEntry));
+    const bounded =
+      filtered.length > MAX_HANDOFF_CHILDREN
+        ? filtered.slice(-MAX_HANDOFF_CHILDREN)
+        : filtered;
+    return Object.freeze(bounded);
+  },
+  wire: {
+    viewSchema: HANDOFF_CHILDREN_SCHEMA,
+    view: (state) => state,
+    summary: true
+  }
+};
 
 let Schema = null;
 try {
@@ -125,6 +366,121 @@ function readHandoffFileUtf8(rawPath, baseDir) {
 }
 
 /**
+ * Verify on the server side (fail-closed) whether the current parent session has genuine
+ * human authorization for the newly handed-off session to execute immediately (`autoExecute: true`).
+ * @param {any} ctx
+ * @param {any} currentSession
+ * @param {string | null | undefined} currentSessionId
+ * @param {any} [currentAgent]
+ * @returns {{ allowed: true, rule: "A" | "B", parentSessionId: string } | { allowed: false, reason: string }}
+ */
+export function verifyParentAutoExecuteAuth(ctx, currentSession, currentSessionId, currentAgent) {
+  const trimmedCurId = typeof currentSessionId === "string" ? currentSessionId.trim() : "";
+  if (!trimmedCurId) {
+    return { allowed: false, reason: "缺少有效的当前会话标识" };
+  }
+
+  let rootSessionId = trimmedCurId;
+  try {
+    rootSessionId = resolveRootSessionId(ctx, currentSession, currentAgent) || trimmedCurId;
+  } catch {
+    return { allowed: false, reason: "解析当前根会话失败" };
+  }
+
+  let rootSession = null;
+  try {
+    const sessionsSvc = getOptionalService(ctx, "sessions");
+    const agentsSvc = getOptionalService(ctx, "agents");
+    rootSession =
+      sessionsSvc?.get?.(rootSessionId) ??
+      agentsSvc?.get?.(rootSessionId)?.session ??
+      (currentSession?.id === rootSessionId ? currentSession : null);
+  } catch {
+    return { allowed: false, reason: "读取上一窗口会话对象失败" };
+  }
+
+  if (!rootSession) {
+    return { allowed: false, reason: "未找到上一窗口根会话，无法核验直接开工授权" };
+  }
+
+  const { events, failed } = readSessionEvents(rootSession);
+  if (failed || !Array.isArray(events) || events.length === 0) {
+    return { allowed: false, reason: "上一窗口会话事件未就绪或读取失败，已按安全策略降级为只读预热" };
+  }
+
+  let sawHuman = false;
+  let historyState = GO_GUARD_STATES.PLANNING;
+  let prevHistoryState = GO_GUARD_STATES.PLANNING;
+  let pendingHandoffAutoExecute = false;
+  let latestHumanText = null;
+  let latestHumanIntent = null;
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev === EVENT_READ_ERROR) {
+      return { allowed: false, reason: "上一窗口存在未完整读取的事件，已按安全策略降级为只读预热" };
+    }
+    if (!sawHuman && isTrustedHandoffAutoExecuteEvent(ev)) {
+      const parentId = ev.data.source.parentSessionId.trim();
+      if (parentId !== rootSessionId) {
+        historyState = GO_GUARD_STATES.EXECUTING;
+      }
+      continue;
+    }
+    if (!isGenuineHumanMessage(ev)) continue;
+
+    sawHuman = true;
+    prevHistoryState = historyState;
+    latestHumanText = extractMessageText(ev);
+    latestHumanIntent = classifyHumanIntent(latestHumanText);
+
+    const handoffAutoExec = isHandoffAutoExecuteRequest(latestHumanText);
+    const handoffContinueInExec =
+      !handoffAutoExec &&
+      historyState === GO_GUARD_STATES.EXECUTING &&
+      hasPositiveHandoffTrigger(latestHumanText) &&
+      isHandoffContinuationMessage(latestHumanText);
+
+    if (handoffAutoExec || handoffContinueInExec) {
+      historyState = GO_GUARD_STATES.PLANNING;
+      pendingHandoffAutoExecute = true;
+    } else if (latestHumanIntent !== null) {
+      if (
+        !(
+          pendingHandoffAutoExecute &&
+          latestHumanIntent === GO_GUARD_STATES.EXECUTING &&
+          !hasExplicitStayInCurrentWindow(latestHumanText)
+        )
+      ) {
+        historyState = latestHumanIntent;
+        pendingHandoffAutoExecute = false;
+      }
+    }
+  }
+
+  if (!sawHuman || latestHumanText === null) {
+    return { allowed: false, reason: "上一窗口缺少真实用户指令，已降级为只读预热" };
+  }
+
+  if (hasExplicitStayInCurrentWindow(latestHumanText)) {
+    return { allowed: false, reason: "上一窗口最新用户指令明确要求留在当前窗口或拒绝换窗" };
+  }
+
+  if (
+    latestHumanIntent === GO_GUARD_STATES.EXECUTING ||
+    isHandoffAutoExecuteRequest(latestHumanText)
+  ) {
+    return { allowed: true, rule: "A", parentSessionId: trimmedCurId };
+  }
+
+  if (prevHistoryState === GO_GUARD_STATES.EXECUTING && isHandoffContinuationMessage(latestHumanText)) {
+    return { allowed: true, rule: "B", parentSessionId: trimmedCurId };
+  }
+
+  return { allowed: false, reason: "上一窗口最新用户指令未明确授权新窗口直接开工" };
+}
+
+/**
  * Build strict read-only background prewarm prompt for the newly created session.
  * @param {{ resolvedHandoffFile: string, title: string, parentTitle?: string | null, customPrompt?: string }} opts
  * @returns {string}
@@ -141,6 +497,28 @@ function buildReadOnlyPrewarmPrompt({ resolvedHandoffFile, title, parentTitle, c
   ];
   if (typeof customPrompt === "string" && customPrompt.trim().length > 0) {
     lines.push("", `补充关注点（仍须严格保持只读待命）：${customPrompt.trim()}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Build authorized auto-execute prompt for a handed-off session when parent authorization succeeded.
+ * @param {{ resolvedHandoffFile: string, title: string, parentTitle?: string | null, customPrompt?: string }} opts
+ * @returns {string}
+ */
+function buildAutoExecutePrompt({ resolvedHandoffFile, title, parentTitle, customPrompt }) {
+  const lines = [
+    `[热切直接开工 / HANDOFF AUTO-EXECUTE] 新会话「${title}」已创建，并已获得用户在上一窗口的明确开工授权（本窗口门禁已自动解锁为执行态）。`,
+    ...(parentTitle ? [`上一窗口标题：「${parentTitle}」`] : []),
+    `请先完整读取交接文档：${resolvedHandoffFile}`,
+    "执行要求：",
+    "1. 先完整读取交接文档，并核对相关目标文件现状与边界是否与交接单一致。",
+    "2. 修改重要正式文件前，必须先按规范在工作区 `_backups/YYYY-MM-DD/` 目录下保留原件副本；若当日同名备份已存在，务必追加时分后缀（如 `_HHmm`），严禁覆盖当日已有旧备份。",
+    "3. 核对无重大矛盾后，直接按交接单中的定稿方案落盘执行、验证结果并向用户汇报产出，无需再次索要「开工」。",
+    "4. 仅在发现重大前提冲突、关键文件缺失或超出交接范围的高风险改动时才暂停请示；若用户中途回复「暂停 / 先别改 / 回方案态」等叫停词，须立即停手。"
+  ];
+  if (typeof customPrompt === "string" && customPrompt.trim().length > 0) {
+    lines.push("", `补充执行关注点：${customPrompt.trim()}`);
   }
   return lines.join("\n");
 }
@@ -366,8 +744,14 @@ function scheduleDeferredArchive({
     timer = setTimeout(() => {
       timer = null;
       if (settled) return;
-      const latestAgent = agentsSvc?.get?.(currentSessionId) ?? currentAgent;
-      if (latestAgent?.status === "idle") {
+      let agentStatus;
+      try {
+        const latestAgent = agentsSvc?.get?.(currentSessionId) ?? currentAgent;
+        agentStatus = latestAgent?.status;
+      } catch {
+        agentStatus = undefined;
+      }
+      if (agentStatus === "idle") {
         doArchive();
         return;
       }
@@ -684,6 +1068,115 @@ export function apply(ctx, config = {}) {
     });
   }
 
+  const registerSingleProjection = (projSvc, projectionDef) => {
+    let disposed = false;
+    let reg;
+    try {
+      reg = projSvc.register(projectionDef);
+    } catch {
+      return undefined;
+    }
+    if (reg && typeof reg.catch === "function") {
+      reg.catch(() => {});
+    }
+    const release = () => {
+      if (disposed) return;
+      disposed = true;
+      try {
+        if (typeof reg === "function") {
+          const out = reg();
+          if (out && typeof out.catch === "function") out.catch(() => {});
+        } else if (reg && typeof reg.dispose === "function") {
+          const out = reg.dispose();
+          if (out && typeof out.catch === "function") out.catch(() => {});
+        }
+      } catch {
+        // Ignore projection dispose errors.
+      }
+    };
+    if (reg && typeof reg.then === "function" && typeof reg !== "function") {
+      reg.then(
+        (handle) => {
+          if (typeof handle === "function") {
+            if (disposed) {
+              try {
+                const out = handle();
+                if (out && typeof out.catch === "function") out.catch(() => {});
+              } catch {
+                // Ignore late projection dispose errors.
+              }
+              return;
+            }
+            reg = handle;
+            return;
+          }
+          if (handle && typeof handle.dispose === "function") {
+            if (disposed) {
+              try {
+                const out = handle.dispose();
+                if (out && typeof out.catch === "function") out.catch(() => {});
+              } catch {
+                // Ignore late projection dispose errors.
+              }
+              return;
+            }
+            reg = handle;
+          }
+        },
+        () => {}
+      );
+    }
+    return release;
+  };
+
+  const mountHandoffProjection = (targetCtx) => {
+    const projSvc = getOptionalService(targetCtx, "sessionProjections");
+    if (!projSvc || typeof projSvc.register !== "function") return undefined;
+    const childCleanups = [];
+    for (const def of [HANDOFF_PARENT_PROJECTION, HANDOFF_CHILDREN_PROJECTION]) {
+      const release = registerSingleProjection(projSvc, def);
+      if (typeof release === "function") {
+        childCleanups.push(release);
+      }
+    }
+    if (childCleanups.length === 0) return undefined;
+    let disposed = false;
+    const releaseAll = () => {
+      if (disposed) return;
+      disposed = true;
+      activeCleanups.delete(releaseAll);
+      for (const fn of childCleanups) {
+        fn();
+      }
+    };
+    activeCleanups.add(releaseAll);
+    return releaseAll;
+  };
+
+  let injectFn = null;
+  try {
+    if (typeof ctx.inject === "function") {
+      injectFn = ctx.inject.bind(ctx);
+    }
+  } catch {
+    injectFn = null;
+  }
+
+  if (injectFn) {
+    try {
+      const stopInject = injectFn(["sessionProjections"], (scopedCtx) =>
+        mountHandoffProjection(scopedCtx)
+      );
+      if (typeof stopInject === "function") {
+        activeCleanups.add(stopInject);
+      }
+    } catch {
+      mountHandoffProjection(ctx);
+    }
+  } else {
+    mountHandoffProjection(ctx);
+  }
+
   const toolDef = defineToolFn({
     name: "session_handoff",
     description:
@@ -711,7 +1204,13 @@ export function apply(ctx, config = {}) {
       },
       prewarmPrompt: {
         type: "string",
-        description: "Optional extra read-only focus instruction for the prewarm message."
+        description: "Optional extra focus instruction for the prewarm or auto-execute message."
+      },
+      autoExecute: {
+        type: "boolean",
+        default: false,
+        description:
+          "Whether the new session may start executing immediately without asking for '开工' again (default false; server-verified against parent human messages and downgraded to read-only prewarm if unauthorized)."
       },
       pinNew: {
         type: "boolean",
@@ -733,6 +1232,11 @@ export function apply(ctx, config = {}) {
         type: "boolean",
         default: false,
         description: "Bypass active session collision checks and force creation of a new session."
+      },
+      autoSwitch: {
+        type: "boolean",
+        description:
+          "Whether to automatically switch the desktop UI to the new session upon completion (default true for same-workspace handoff, false for dispatch or cross-workspace)."
       }
     },
     output: {
@@ -750,8 +1254,13 @@ export function apply(ctx, config = {}) {
           pinned: { type: "boolean" },
           unpinnedCurrent: { type: "boolean" },
           prewarmed: { type: "boolean" },
+          autoExecute: { type: "boolean" },
+          autoExecuteDowngraded: { type: "boolean" },
           archiveScheduled: { type: "boolean" },
           uiOpened: { type: "boolean" },
+          autoSwitch: { type: "boolean" },
+          parentSessionId: { type: "string" },
+          parentTitle: { type: "string" },
           ancestors: { type: "array", items: { type: "string" } },
           conflicts: {
             type: "array",
@@ -768,7 +1277,39 @@ export function apply(ctx, config = {}) {
           message: { type: "string", required: true }
         }
       },
-      render: (_args, value) => [{ type: "text", text: renderToolResult(value) }]
+      render: (_args, value) => [{ type: "text", text: renderToolResult(value) }],
+      presentationMeta: (_args, value) => {
+        if (
+          value &&
+          typeof value === "object" &&
+          value.status === "ok" &&
+          typeof value.newSessionId === "string" &&
+          value.newSessionId.length > 0
+        ) {
+          const meta = {
+            kind: "dsh-context-kit/handoff",
+            status: "ok",
+            mode: value.mode === "dispatch" ? "dispatch" : "handoff",
+            autoSwitch: value.autoSwitch === true && value.uiOpened !== true,
+            newSessionId: value.newSessionId
+          };
+          if (typeof value.title === "string" && value.title.length > 0) {
+            meta.title = value.title;
+          }
+          if (typeof value.parentSessionId === "string" && value.parentSessionId.length > 0) {
+            meta.parentSessionId = value.parentSessionId;
+          }
+          if (typeof value.parentTitle === "string" && value.parentTitle.length > 0) {
+            meta.parentTitle = value.parentTitle;
+          }
+          return meta;
+        }
+        return {
+          kind: "dsh-context-kit/handoff",
+          status: typeof value?.status === "string" && value.status.length > 0 ? value.status : "error",
+          autoSwitch: false
+        };
+      }
     },
     async execute(args, exec) {
       const trimmedTitle = typeof args?.title === "string" ? args.title.trim() : "";
@@ -784,11 +1325,30 @@ export function apply(ctx, config = {}) {
       const pinNew = parseOptionalBoolean(args?.pinNew, true);
       const archiveCurrent = parseOptionalBoolean(args?.archiveCurrent, false);
       const forceNew = parseOptionalBoolean(args?.forceNew, false);
+      const requestedAutoExecute = parseOptionalBoolean(args?.autoExecute, false);
 
       const currentAgent = exec?.agent ?? null;
       const currentSession = exec?.session ?? currentAgent?.session ?? null;
-      const currentSessionId = currentSession?.id ?? currentAgent?.id ?? exec?.sessionId ?? null;
+      const rawCurrentSessionId = currentSession?.id ?? currentAgent?.id ?? exec?.sessionId ?? null;
+      const currentSessionId =
+        typeof rawCurrentSessionId === "string" && rawCurrentSessionId.trim().length > 0
+          ? rawCurrentSessionId.trim()
+          : null;
       const currentCwd = currentSession?.header?.cwd ?? exec?.cwd ?? process.cwd();
+
+      let autoExecute = false;
+      let autoExecuteDowngraded = false;
+      let downgradeReason = "";
+      if (requestedAutoExecute) {
+        const auth = verifyParentAutoExecuteAuth(ctx, currentSession, currentSessionId, currentAgent);
+        if (auth.allowed) {
+          autoExecute = true;
+        } else {
+          autoExecute = false;
+          autoExecuteDowngraded = true;
+          downgradeReason = auth.reason || "未通过父窗口授权核验";
+        }
+      }
 
       const fileCheck = readHandoffFileUtf8(args?.handoffFile, currentCwd);
       if (!fileCheck.ok) {
@@ -842,6 +1402,10 @@ export function apply(ctx, config = {}) {
 
       const unpinCurrent = parseOptionalBoolean(
         args?.unpinCurrent,
+        mode === "handoff" && !isCrossWorkspace
+      );
+      const autoSwitch = parseOptionalBoolean(
+        args?.autoSwitch,
         mode === "handoff" && !isCrossWorkspace
       );
 
@@ -963,6 +1527,16 @@ export function apply(ctx, config = {}) {
         return creationOutcome.result;
       }
       const { newAgent, newSession, newSessionId, attachWarning } = creationOutcome;
+      if (
+        autoExecute &&
+        (!currentSessionId ||
+          String(currentSessionId).trim().length === 0 ||
+          String(currentSessionId).trim() === newSessionId)
+      ) {
+        autoExecute = false;
+        autoExecuteDowngraded = true;
+        downgradeReason = "当前会话标识无效或与新会话冲突";
+      }
       const warnings = [];
       if (attachWarning) warnings.push(attachWarning);
 
@@ -1055,24 +1629,59 @@ export function apply(ctx, config = {}) {
       }
       const ancestors = lineageResult.ancestors;
 
-      // Background read-only prewarm
+      // Background prewarm or server-authorized auto-execute followup
+      if (autoExecute) {
+        const recheck = verifyParentAutoExecuteAuth(ctx, currentSession, currentSessionId, currentAgent);
+        if (!recheck.allowed) {
+          autoExecute = false;
+          autoExecuteDowngraded = true;
+          downgradeReason = recheck.reason || "父窗口最新状态已变更，未通过入队前授权复验";
+        }
+      }
+
       let prewarmed = false;
       let prewarmNote = "";
+      const wasAutoExecute = autoExecute;
       try {
         if (typeof newAgent.followup === "function") {
-          const prewarmText = buildReadOnlyPrewarmPrompt({
-            resolvedHandoffFile,
-            title: trimmedTitle,
-            parentTitle,
-            customPrompt: args?.prewarmPrompt
-          });
+          const authParentId = currentSessionId ?? "";
+          const followupText = wasAutoExecute
+            ? buildAutoExecutePrompt({
+                resolvedHandoffFile,
+                title: trimmedTitle,
+                parentTitle,
+                customPrompt: args?.prewarmPrompt
+              })
+            : buildReadOnlyPrewarmPrompt({
+                resolvedHandoffFile,
+                title: trimmedTitle,
+                parentTitle,
+                customPrompt: args?.prewarmPrompt
+              });
+          const msgSource = wasAutoExecute
+            ? {
+                kind: "session-handoff",
+                form: "notice",
+                summary: "热切交接并直接开工",
+                parentSessionId: authParentId,
+                ...(parentTitle ? { parentTitle } : {}),
+                handoffFile: resolvedHandoffFile,
+                mode,
+                autoExecute: true,
+                authorizedByParentSessionId: authParentId
+              }
+            : {
+                kind: "session-handoff",
+                form: "notice",
+                summary: "只读预热交接上下文",
+                ...(currentSessionId ? { parentSessionId: currentSessionId } : {}),
+                ...(parentTitle ? { parentTitle } : {}),
+                handoffFile: resolvedHandoffFile,
+                mode
+              };
           const msg = createUserMessageFn({
-            content: [{ type: "text", text: prewarmText }],
-            source: {
-              kind: "session-handoff",
-              form: "notice",
-              summary: "只读预热交接上下文"
-            }
+            content: [{ type: "text", text: followupText }],
+            source: msgSource
           });
           const followupPromise = newAgent.followup(msg);
           if (followupPromise && typeof followupPromise.then === "function") {
@@ -1089,11 +1698,28 @@ export function apply(ctx, config = {}) {
             });
           }
           prewarmed = true;
-          prewarmNote = "已提交只读预热指令。";
+          prewarmNote = wasAutoExecute
+            ? "已通过父窗口授权核验并提交新窗口直接开工指令。"
+            : autoExecuteDowngraded
+              ? `未通过父窗口直接开工授权核验（${downgradeReason}），已自动降级并提交只读预热指令。`
+              : "已提交只读预热指令。";
+        } else {
+          prewarmed = false;
+          autoExecute = false;
+          prewarmNote = wasAutoExecute
+            ? "已通过父窗口授权核验，但新窗口暂不支持自动入队（未自动解锁，请进入新窗口后手动触发）。"
+            : autoExecuteDowngraded
+              ? `未通过父窗口直接开工授权核验（${downgradeReason}），已降级为只读待命，且新窗口暂不支持自动入队（请进入新窗口后手动触发）。`
+              : "新窗口暂不支持自动预热入队（请进入新窗口后手动触发）。";
         }
       } catch {
         prewarmed = false;
-        prewarmNote = "只读预热入队失败（可进入新窗口后手动触发）。";
+        autoExecute = false;
+        prewarmNote = wasAutoExecute
+          ? "已通过父窗口授权核验，但直接开工指令入队失败（未自动解锁，请进入新窗口后手动触发）。"
+          : autoExecuteDowngraded
+            ? `未通过父窗口直接开工授权核验（${downgradeReason}），已降级为只读待命，且只读预热入队失败（请进入新窗口后手动触发）。`
+            : "只读预热入队失败（可进入新窗口后手动触发）。";
       }
 
       // Deferred safe archive (only once currentAgent reaches "idle")
@@ -1118,16 +1744,18 @@ export function apply(ctx, config = {}) {
         }
       }
 
-      // UI jump (feature-detected)
+      // UI jump (feature-detected, gated by autoSwitch)
       let uiOpened = false;
-      const uiWorkspace = getOptionalService(ctx, "uiWorkspace");
-      try {
-        if (uiWorkspace && typeof uiWorkspace.openSession === "function") {
-          const opened = await uiWorkspace.openSession(newSessionId);
-          uiOpened = opened !== false;
+      if (autoSwitch) {
+        const uiWorkspace = getOptionalService(ctx, "uiWorkspace");
+        try {
+          if (uiWorkspace && typeof uiWorkspace.openSession === "function") {
+            const opened = await uiWorkspace.openSession(newSessionId);
+            uiOpened = opened !== false;
+          }
+        } catch {
+          uiOpened = false;
         }
-      } catch {
-        uiOpened = false;
       }
 
       const lineageNote = lineageResult.ok ? "" : `（谱系记录告警：${lineageResult.error}）`;
@@ -1143,7 +1771,9 @@ export function apply(ctx, config = {}) {
         ? `已创建并切换至新会话「${trimmedTitle}」（ID: ${newSessionId}），交接文件：${resolvedHandoffFile}。${prewarmNote}${currentWindowNote}${warningsNote}${lineageNote}`
         : attachFailed && !pinned
           ? `已创建新会话「${trimmedTitle}」（ID: ${newSessionId}），但工作区关联失败，左侧边栏可见性暂未确认。交接文件：${resolvedHandoffFile}。${prewarmNote}${currentWindowNote}${warningsNote}${lineageNote}`
-          : `已创建新会话「${trimmedTitle}」（ID: ${newSessionId}），${pinned ? "已在左侧边栏置顶（Pinned）" : "可在左侧边栏工作区列表找到"}；当前环境暂不支持自动跳转，请点击左侧边栏中的「${trimmedTitle}」继续。交接文件：${resolvedHandoffFile}。${prewarmNote}${currentWindowNote}${warningsNote}${lineageNote}`;
+          : autoSwitch
+            ? `已创建新会话「${trimmedTitle}」（ID: ${newSessionId}），${pinned ? "已在左侧边栏置顶（Pinned）" : "可在左侧边栏工作区列表找到"}；桌面端将自动切换至新窗口；如未自动跳转，请点击左侧边栏中的「${trimmedTitle}」继续。交接文件：${resolvedHandoffFile}。${prewarmNote}${currentWindowNote}${warningsNote}${lineageNote}`
+            : `已创建新会话「${trimmedTitle}」（ID: ${newSessionId}），${pinned ? "已在左侧边栏置顶（Pinned）" : "可在左侧边栏工作区列表找到"}；已保持当前窗口不自动跳转，需要时请点击左侧边栏中的「${trimmedTitle}」查看。交接文件：${resolvedHandoffFile}。${prewarmNote}${currentWindowNote}${warningsNote}${lineageNote}`;
 
       return {
         status: "ok",
@@ -1156,8 +1786,13 @@ export function apply(ctx, config = {}) {
         pinned,
         unpinnedCurrent,
         prewarmed,
+        autoExecute,
+        autoExecuteDowngraded,
         archiveScheduled,
         uiOpened,
+        autoSwitch,
+        ...(currentSessionId ? { parentSessionId: currentSessionId } : {}),
+        ...(parentTitle ? { parentTitle } : {}),
         ancestors,
         message
       };

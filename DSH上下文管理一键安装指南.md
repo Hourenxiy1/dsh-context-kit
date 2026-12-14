@@ -4,7 +4,7 @@
 >
 > 这份文档会帮你的 Windows 版 **DeepSeek Harness（DSH）** 自动装上「上下文管家」插件套装，让它拥有三个实用能力：
 > 1. **快聊满了早提醒**：对话太长、快要忘事或变慢时主动提示换新窗口；
-> 2. **一键热切接力**：把当前进展浓缩成简洁交接单，自动开好并置顶一个新窗口接着干；
+> 2. **一键热切接力**：把当前进展浓缩成简洁交接单，自动开好并置顶一个新窗口接着干；支持按你的指令选择「热切开工（切过去直接执行）」或「先热切（只读待命）」，同区热切自动跳过去，新窗口顶部栏自带「上一窗口」按钮可随时回看，发起过热切或派单的窗口顶部栏也会自动出现「下一窗口」一键直达/下拉切换菜单；
 > 3. **动手前先问你确认**：修改重要文档或表格前先留备份、先用大白话讲清楚方案，等你回复「开工」再落盘。
 >
 > **怎么用**：你不需要懂任何代码，也不用提前装 Git、Node.js 或 Python。直接把这份 `.md` 文件拖进 DSH 对话框，对它说一句：**「按这份指南帮我自动安装」**，最后按提示重启一次 DSH 就完成了。安装前会自动备份旧配置，随时可回滚还原。
@@ -87,13 +87,13 @@ if (Test-Path $GlobalAgentsPath) {
 #### 通道 A：在线下载 GitHub Release `.tgz`
 
 - Release 下载地址：
-  `https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.0.0/dsh-context-kit-1.0.0.tgz`
-- 预期 SHA-256 校验值：`fdf31485ae40379e0e833fd89a029465d3fdbf868f9f6b159119f085ced1171a`
+  `https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.1.0/dsh-context-kit-1.1.0.tgz`
+- 预期 SHA-256 校验值：`e36ceef7e22d8ee7a780206ba7aac7a7b776a5afec2dc5a3e4d8c80852eb614b`
 
 ```powershell
-$ReleaseUrl = "https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.0.0/dsh-context-kit-1.0.0.tgz"
-$ExpectedSha256 = "fdf31485ae40379e0e833fd89a029465d3fdbf868f9f6b159119f085ced1171a"
-$TgzPath = Join-Path $TarballDir "dsh-context-kit-1.0.0.tgz"
+$ReleaseUrl = "https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.1.0/dsh-context-kit-1.1.0.tgz"
+$ExpectedSha256 = "e36ceef7e22d8ee7a780206ba7aac7a7b776a5afec2dc5a3e4d8c80852eb614b"
+$TgzPath = Join-Path $TarballDir "dsh-context-kit-1.1.0.tgz"
 
 try {
   Invoke-WebRequest -Uri $ReleaseUrl -OutFile $TgzPath -TimeoutSec 60 -UseBasicParsing
@@ -110,8 +110,8 @@ try {
 
 #### 通道 B：离线本地 `.tgz` 传包直装（应对 GitHub 访问超时）
 
-1. 如果通道 A 超时或失败，用大白话请用户把电脑上下载好的 `dsh-context-kit-1.0.0.tgz` 文件直接拖进当前对话框（或告诉存放路径）；
-2. 拿到用户的本地 `.tgz` 路径后，将其复制保存到持久化目录 `$TgzPath`（`$DshHome\plugins\tarballs\dsh-context-kit-1.0.0.tgz`，避免日后清理临时目录导致依赖失效），跳过网络下载，继续执行第 4 步。
+1. 如果通道 A 超时或失败，用大白话请用户把电脑上下载好的 `dsh-context-kit-1.1.0.tgz` 文件直接拖进当前对话框（或告诉存放路径）；
+2. 拿到用户的本地 `.tgz` 路径后，将其复制保存到持久化目录 `$TgzPath`（`$DshHome\plugins\tarballs\dsh-context-kit-1.1.0.tgz`，避免日后清理临时目录导致依赖失效），跳过网络下载，继续执行第 4 步。
 
 ---
 

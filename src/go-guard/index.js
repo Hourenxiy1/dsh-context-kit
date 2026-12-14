@@ -1,6 +1,17 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { readJsonSafe, writeJsonAtomic } from "../shared/atomic-fs.js";
+import {
+  EVENT_READ_ERROR,
+  GO_GUARD_STATES,
+  classifyHumanIntent,
+  hasExplicitStayInCurrentWindow,
+  hasPositiveHandoffTrigger,
+  isHandoffAutoExecuteRequest,
+  isHandoffContinuationMessage,
+  isTrustedHandoffAutoExecuteEvent,
+  readSessionEvents
+} from "../shared/go-intent.js";
 import { isWithinSafeDir } from "../shared/path-safety.js";
 import {
   extractMessageText,
@@ -11,13 +22,10 @@ import {
   safeSessionFileKey
 } from "../shared/session-utils.js";
 
+export { GO_GUARD_STATES, classifyHumanIntent };
+
 export const name = "go-guard";
 export const inject = [];
-
-export const GO_GUARD_STATES = Object.freeze({
-  PLANNING: "PLANNING",
-  EXECUTING: "EXECUTING"
-});
 
 const DEFAULT_SAFE_DIRS = ["_交接", ".scratch", "_backups"];
 const STRICT_SAFE_DIRS = ["_交接", "_backups"];
@@ -29,38 +37,8 @@ const TERMINAL_WRITE_TOOLS = new Set(["terminal_open", "terminal_send"]);
 const PLANNING_USER_GUIDANCE =
   "请立即停止继续尝试写入或变更操作，切勿向用户机械复述“尝试写入被系统拦截”等内部提示；请改用自然、平和的大白话向用户说明当前已核查到的现状与拟定的具体改动计划，并请用户确认后回复「开工」再落盘执行。";
 
-const STOP_PHRASES = [
-  "暂停",
-  "先别改",
-  "先停",
-  "停一下",
-  "回方案态",
-  "只读模式",
-  "重新定方案",
-  "停止修改"
-];
-
-const GO_PHRASES = [
-  "开工",
-  "开始执行",
-  "动手",
-  "按方案执行",
-  "直接改",
-  "可以改",
-  "同意修改",
-  "同意方案",
-  "确认执行"
-];
-
-const HARMLESS_IDIOM_RE =
-  /没问题|没毛病|没错|不错|不用客气|不客气|不用谢|不管怎样|不管了|废话不多说|未完成项|未完成|未处理|未解决|未通过|未修改|未保存/g;
-const QUESTION_WORD_RE = /(?:能不能|可不可以|要不要|是否|是不是|行不行|好不好)/;
-const DEFERRAL_PREFIX_RE =
-  /(?:等我|等确认|待确认|确认后|确定后|之后再|以后再|稍后再|然后再|再说|再决定|之前|以前|如果|假如|倘若|要是|一旦|除非|等到|直到|先看|先查|先分析|先评估|先出方案|先定方案|后再|先别|暂不|暂时不|暂时别|还没|还未|尚未|别急|不急)/;
-const STRONG_NEGATION_PREFIX_RE =
-  /(?:不要|别|切勿|请勿|勿|莫|不能|不可|不可以|不得|不同意|不准|不许|不让|不叫|没让|没叫|未曾|尚未|还没|拒绝|禁止|取消|停止|暂停|无需|不必|不用)/;
-const BARE_NEGATION_PREFIX_RE = /(?:未|不|没|非)\s*(?:去|直接|现在|马上|立刻|就|擅自|盲目|急着)?$/;
-const NEGATION_SUFFIX_RE = /^(?:是不行|不可能|不允许|太早|还早|暂缓|先等等|先放一放|再说|吧\?|吗|呢|么)/;
+const HANDOFF_AUTO_EXECUTE_GUIDANCE =
+  "用户明确要求「热切到新窗口直接开工」，请勿在当前窗口直接修改正式文件；请先将定稿方案与备份要求写入 `_交接/` 交接文档，再调用 `session_handoff`（传入 `autoExecute: true`）创建新窗口，由新窗口自动解锁并执行。若用户改口要求留在当前窗口执行，待其确认后再落盘。";
 
 const PS_MUTATORS = new Set([
   "out-file",
@@ -231,67 +209,6 @@ export function buildBlockedResponse(message) {
       info: { name: "GoGuardBlockedError", code: "GO_GUARD_BLOCKED" }
     }
   };
-}
-
-/**
- * Classify genuine human message text into PLANNING / EXECUTING / null.
- * Evaluates clause-by-clause so negated or deferred GO phrases never unlock.
- * @param {string} text
- * @returns {"PLANNING" | "EXECUTING" | null}
- */
-export function classifyHumanIntent(text) {
-  if (typeof text !== "string" || text.trim().length === 0) return null;
-
-  const parts = text.split(/([。！？!?\n\r；;，,]+)/);
-  let nextIntent = null;
-
-  for (let i = 0; i < parts.length; i += 2) {
-    const clause = (parts[i] ?? "").trim();
-    const delim = parts[i + 1] ?? "";
-    if (!clause) continue;
-
-    if (STOP_PHRASES.some((phrase) => clause.includes(phrase))) {
-      nextIntent = GO_GUARD_STATES.PLANNING;
-      continue;
-    }
-
-    if (delim.includes("?") || delim.includes("？") || /[吗么呢]$/.test(clause)) {
-      continue;
-    }
-
-    const cleaned = clause.replace(HARMLESS_IDIOM_RE, "");
-    if (QUESTION_WORD_RE.test(cleaned)) {
-      continue;
-    }
-
-    let matchedPositiveGo = false;
-    for (const phrase of GO_PHRASES) {
-      let searchFrom = 0;
-      while (searchFrom < cleaned.length) {
-        const idx = cleaned.indexOf(phrase, searchFrom);
-        if (idx === -1) break;
-        const prefix = cleaned.slice(0, idx);
-        const suffix = cleaned.slice(idx + phrase.length);
-        const blocked =
-          DEFERRAL_PREFIX_RE.test(prefix) ||
-          STRONG_NEGATION_PREFIX_RE.test(prefix) ||
-          BARE_NEGATION_PREFIX_RE.test(prefix) ||
-          NEGATION_SUFFIX_RE.test(suffix);
-        if (!blocked) {
-          matchedPositiveGo = true;
-          break;
-        }
-        searchFrom = idx + phrase.length;
-      }
-      if (matchedPositiveGo) break;
-    }
-
-    if (matchedPositiveGo) {
-      nextIntent = GO_GUARD_STATES.EXECUTING;
-    }
-  }
-
-  return nextIntent;
 }
 
 /**
@@ -766,54 +683,6 @@ export function isReadOnlyShellCommand(cmd) {
   return parsed.segments.every(isReadOnlySegment);
 }
 
-const EVENT_READ_ERROR = Symbol("go-guard.event-read-error");
-
-/**
- * Resolve session events list from a session object if exposed.
- * Failed element reads via `eventAt(i)` are tagged with `EVENT_READ_ERROR`
- * so sync cursors never skip past transient read errors.
- * @param {any} session
- * @returns {any[] | null}
- */
-function readSessionEvents(session) {
-  if (!session) return { events: null, failed: false };
-  if (Array.isArray(session.events)) return { events: session.events, failed: false };
-  if (Array.isArray(session.messages)) return { events: session.messages, failed: false };
-  let hadReadFailure = false;
-  if (typeof session.snapshotEvents === "function") {
-    try {
-      const list = session.snapshotEvents();
-      if (Array.isArray(list)) return { events: list, failed: false };
-    } catch {
-      hadReadFailure = true;
-    }
-  }
-  if (typeof session.getEvents === "function") {
-    try {
-      const list = session.getEvents();
-      if (Array.isArray(list)) return { events: list, failed: false };
-    } catch {
-      hadReadFailure = true;
-    }
-  }
-  if (Number.isInteger(session.seq) && session.seq >= 0 && typeof session.eventAt === "function") {
-    const list = [];
-    for (let i = 0; i < session.seq; i++) {
-      try {
-        list.push(session.eventAt(i));
-      } catch {
-        list.push(EVENT_READ_ERROR);
-      }
-    }
-    return { events: list, failed: false };
-  }
-  return { events: null, failed: hadReadFailure };
-}
-
-function getSessionEvents(session) {
-  return readSessionEvents(session).events;
-}
-
 /**
  * Compute a deterministic event key when available.
  * @param {any} event
@@ -858,6 +727,8 @@ export function apply(ctx, config = {}) {
   const lastSyncedIndexByRoot = new Map();
   /** @type {Map<string, string[]>} */
   const pendingEventTextsByRoot = new Map();
+  /** @type {Set<string>} */
+  const sawHumanByRoot = new Set();
 
   const getStateFile = (rootId) => join(stateDir, `${safeSessionFileKey(rootId)}.json`);
 
@@ -875,62 +746,156 @@ export function apply(ctx, config = {}) {
     const res = readJsonSafe(file, null);
     if (!res.ok) {
       // Corrupt or unreadable state: fail-safe to PLANNING in memory without overwriting disk.
-      return { corrupt: true, state: GO_GUARD_STATES.PLANNING };
+      return {
+        corrupt: true,
+        state: GO_GUARD_STATES.PLANNING,
+        sawHuman: true,
+        unlockedBy: null,
+        pendingHandoffAutoExecute: false
+      };
     }
     if (!res.existed) {
-      return { corrupt: false, state: GO_GUARD_STATES.PLANNING };
+      return {
+        corrupt: false,
+        state: GO_GUARD_STATES.PLANNING,
+        sawHuman: false,
+        unlockedBy: null,
+        pendingHandoffAutoExecute: false
+      };
     }
     const rawState = res.data?.state;
     if (rawState !== GO_GUARD_STATES.PLANNING && rawState !== GO_GUARD_STATES.EXECUTING) {
-      return { corrupt: true, state: GO_GUARD_STATES.PLANNING };
+      return {
+        corrupt: true,
+        state: GO_GUARD_STATES.PLANNING,
+        sawHuman: true,
+        unlockedBy: null,
+        pendingHandoffAutoExecute: false
+      };
     }
-    return { corrupt: false, state: rawState };
+    const unlockedBy = typeof res.data?.unlockedBy === "string" ? res.data.unlockedBy : null;
+    const sawHuman =
+      res.data?.sawHuman === true ||
+      (res.data?.sawHuman === undefined && unlockedBy !== "handoff");
+    const pendingHandoffAutoExecute = res.data?.pendingHandoffAutoExecute === true;
+    return { corrupt: false, state: rawState, sawHuman, unlockedBy, pendingHandoffAutoExecute };
   };
 
   const applyHumanEvent = (rootId, event, eventKey) => {
     if (!isGenuineHumanMessage(event)) return;
+    sawHumanByRoot.add(rootId);
     const text = extractMessageText(event);
     markSeenKey(rootId, eventKey);
 
     const intent = classifyHumanIntent(text);
-    if (!intent) return;
-
     const current = loadRootState(rootId);
     if (current.corrupt) {
       // Never silently overwrite corrupt state.
       return;
     }
 
+    const handoffAutoExec = isHandoffAutoExecuteRequest(text);
+    const handoffContinueInExec =
+      !handoffAutoExec &&
+      current.state === GO_GUARD_STATES.EXECUTING &&
+      hasPositiveHandoffTrigger(text) &&
+      isHandoffContinuationMessage(text);
+
+    if (handoffAutoExec || handoffContinueInExec) {
+      writeJsonAtomic(getStateFile(rootId), {
+        version: 1,
+        rootSessionId: rootId,
+        state: GO_GUARD_STATES.PLANNING,
+        unlockedBy: "human",
+        sawHuman: true,
+        pendingHandoffAutoExecute: true,
+        lastEventKey: eventKey,
+        updatedAt: Date.now()
+      });
+      return;
+    }
+
+    if (intent) {
+      if (
+        current.pendingHandoffAutoExecute &&
+        intent === GO_GUARD_STATES.EXECUTING &&
+        !hasExplicitStayInCurrentWindow(text)
+      ) {
+        return;
+      }
+      writeJsonAtomic(getStateFile(rootId), {
+        version: 1,
+        rootSessionId: rootId,
+        state: intent,
+        unlockedBy: "human",
+        sawHuman: true,
+        pendingHandoffAutoExecute: false,
+        lastEventKey: eventKey,
+        updatedAt: Date.now()
+      });
+      return;
+    }
+
+    if (!current.sawHuman) {
+      writeJsonAtomic(getStateFile(rootId), {
+        version: 1,
+        rootSessionId: rootId,
+        state: current.state,
+        unlockedBy: current.unlockedBy ?? "human",
+        sawHuman: true,
+        pendingHandoffAutoExecute: current.pendingHandoffAutoExecute,
+        lastEventKey: eventKey,
+        updatedAt: Date.now()
+      });
+    }
+  };
+
+  const applyTrustedHandoffEvent = (rootId, event, eventKey) => {
+    if (!isTrustedHandoffAutoExecuteEvent(event)) return;
+    const parentId = event.data.source.parentSessionId.trim();
+    if (parentId === rootId) return;
+    if (sawHumanByRoot.has(rootId)) return;
+
+    const current = loadRootState(rootId);
+    if (current.corrupt || current.sawHuman) {
+      return;
+    }
+
+    markSeenKey(rootId, eventKey);
     writeJsonAtomic(getStateFile(rootId), {
       version: 1,
       rootSessionId: rootId,
-      state: intent,
+      state: GO_GUARD_STATES.EXECUTING,
+      unlockedBy: "handoff",
+      sawHuman: false,
+      parentSessionId: parentId,
       lastEventKey: eventKey,
       updatedAt: Date.now()
     });
   };
 
-  const syncFromRootSessionEvents = (rootId, rootSession) => {
-    const { events, failed } = readSessionEvents(rootSession);
-    if (failed) return { ok: false };
-    if (!events || events.length === 0) return { ok: true };
-
-    const lastIdx = lastSyncedIndexByRoot.get(rootId) ?? -1;
-    if (lastIdx >= events.length - 1) return { ok: true };
-
+  const syncEventRange = (rootId, events, startIdx, endIdx) => {
     const pending = pendingEventTextsByRoot.get(rootId);
     const seen = seenEventKeysByRoot.get(rootId);
-    let syncedUpTo = lastIdx;
+    let syncedUpTo = startIdx - 1;
     let hadReadError = false;
+    const limit = Math.min(endIdx, events.length - 1);
 
-    for (let i = lastIdx + 1; i < events.length; i++) {
+    for (let i = startIdx; i <= limit; i++) {
       const ev = events[i];
       if (ev === EVENT_READ_ERROR) {
         hadReadError = true;
         break;
       }
       syncedUpTo = i;
-      if (!isGenuineHumanMessage(ev)) continue;
+
+      const isHuman = isGenuineHumanMessage(ev);
+      const isTrustedNotice = !isHuman && isTrustedHandoffAutoExecuteEvent(ev);
+      if (!isHuman && !isTrustedNotice) continue;
+
+      if (isHuman) {
+        sawHumanByRoot.add(rootId);
+      }
 
       const hasExplicitId =
         ev?.id !== undefined ||
@@ -944,49 +909,122 @@ export function apply(ctx, config = {}) {
         continue;
       }
 
-      const evText = extractMessageText(ev);
-      if (pending && pending.length > 0) {
-        const matchIdx = pending.indexOf(evText);
-        if (matchIdx !== -1) {
-          pending.splice(matchIdx, 1);
-          continue;
+      if (isHuman) {
+        const evText = extractMessageText(ev);
+        if (pending && pending.length > 0) {
+          const matchIdx = pending.indexOf(evText);
+          if (matchIdx !== -1) {
+            pending.splice(matchIdx, 1);
+            continue;
+          }
         }
+        applyHumanEvent(rootId, ev, evKey);
+      } else if (!sawHumanByRoot.has(rootId)) {
+        applyTrustedHandoffEvent(rootId, ev, evKey);
       }
-
-      applyHumanEvent(rootId, ev, evKey);
     }
 
-    lastSyncedIndexByRoot.set(rootId, syncedUpTo);
-    return { ok: !hadReadError };
+    return { ok: !hadReadError, syncedUpTo };
+  };
+
+  const syncFromRootSessionEvents = (rootId, rootSession) => {
+    const { events, failed } = readSessionEvents(rootSession);
+    if (failed) return { ok: false };
+    if (!events || events.length === 0) return { ok: true };
+
+    const lastIdx = lastSyncedIndexByRoot.get(rootId) ?? -1;
+    if (lastIdx >= events.length - 1) return { ok: true };
+
+    const rangeRes = syncEventRange(rootId, events, lastIdx + 1, events.length - 1);
+    if (rangeRes.syncedUpTo > lastIdx) {
+      lastSyncedIndexByRoot.set(rootId, rangeRes.syncedUpTo);
+    }
+    return { ok: rangeRes.ok };
   };
 
   ctx.on("session/event", (session, event) => {
-    if (!isGenuineHumanMessage(event)) return;
-    const rootId = resolveRootSessionId(ctx, session);
+    const isHuman = isGenuineHumanMessage(event);
+    const isTrustedNotice = !isHuman && isTrustedHandoffAutoExecuteEvent(event);
+    if (!isHuman && !isTrustedNotice) return;
+
+    let rootId = null;
+    try {
+      rootId = resolveRootSessionId(ctx, session);
+    } catch {
+      return;
+    }
     if (!rootId) return;
 
-    const sessionsSvc = getOptionalService(ctx, "sessions");
-    const rootSession = sessionsSvc?.get?.(rootId) ?? (session?.id === rootId ? session : null);
-    const events = getSessionEvents(rootSession);
+    if (isTrustedNotice && session?.id && session.id !== rootId) {
+      return;
+    }
+
+    let rootSession = null;
+    let sessionGetFailed = false;
+    try {
+      const sessionsSvc = getOptionalService(ctx, "sessions");
+      rootSession = sessionsSvc?.get?.(rootId) ?? (session?.id === rootId ? session : null);
+    } catch {
+      sessionGetFailed = true;
+      rootSession = session?.id === rootId ? session : null;
+    }
+    if (isTrustedNotice && sessionGetFailed) {
+      return;
+    }
+
+    const { events, failed } = readSessionEvents(rootSession);
+    if (isTrustedNotice && failed) {
+      return;
+    }
+
     const idx =
       events && events.length > 0 && events[events.length - 1] === event
         ? events.length - 1
         : undefined;
 
     if (typeof idx === "number") {
-      lastSyncedIndexByRoot.set(rootId, idx);
-    } else {
-      let pending = pendingEventTextsByRoot.get(rootId);
-      if (!pending) {
-        pending = [];
-        pendingEventTextsByRoot.set(rootId, pending);
+      const prevIdx = lastSyncedIndexByRoot.get(rootId) ?? -1;
+      let catchUpOk = true;
+      if (idx > prevIdx + 1) {
+        const catchUp = syncEventRange(rootId, events, prevIdx + 1, idx - 1);
+        if (catchUp.syncedUpTo > prevIdx) {
+          lastSyncedIndexByRoot.set(rootId, catchUp.syncedUpTo);
+        }
+        catchUpOk = catchUp.ok;
+        if (!catchUpOk && isTrustedNotice) {
+          return;
+        }
       }
-      pending.push(extractMessageText(event));
-      if (pending.length > 50) pending.shift();
+      if (catchUpOk) {
+        lastSyncedIndexByRoot.set(rootId, idx);
+      }
+    } else {
+      if (isTrustedNotice && Array.isArray(events)) {
+        for (const ev of events) {
+          if (ev === EVENT_READ_ERROR) return;
+          if (isGenuineHumanMessage(ev)) {
+            sawHumanByRoot.add(rootId);
+            return;
+          }
+        }
+      }
+      if (isHuman) {
+        let pending = pendingEventTextsByRoot.get(rootId);
+        if (!pending) {
+          pending = [];
+          pendingEventTextsByRoot.set(rootId, pending);
+        }
+        pending.push(extractMessageText(event));
+        if (pending.length > 50) pending.shift();
+      }
     }
 
     const evKey = computeEventKey(event, idx);
-    applyHumanEvent(rootId, event, evKey);
+    if (isHuman) {
+      applyHumanEvent(rootId, event, evKey);
+    } else {
+      applyTrustedHandoffEvent(rootId, event, evKey);
+    }
   });
 
   ctx.on(
@@ -999,38 +1037,53 @@ export function apply(ctx, config = {}) {
       const sessionsSvc = getOptionalService(ctx, "sessions");
       const agentsSvc = getOptionalService(ctx, "agents");
       const agent = exec?.agent;
-      const session =
-        exec?.session ??
-        agent?.session ??
-        (exec?.sessionId
-          ? (sessionsSvc?.get?.(exec.sessionId) ?? { id: exec.sessionId })
-          : agent?.id
-            ? (sessionsSvc?.get?.(agent.id) ?? { id: agent.id })
-            : undefined);
-      const rootId = resolveRootSessionId(ctx, session, agent);
-
-      let currentState = GO_GUARD_STATES.PLANNING;
+      let session;
+      let rootId;
+      let rootState = { state: GO_GUARD_STATES.PLANNING, pendingHandoffAutoExecute: false };
       let rootSession = null;
-      if (rootId) {
-        rootSession =
-          sessionsSvc?.get?.(rootId) ??
-          agentsSvc?.get?.(rootId)?.session ??
-          (session?.id === rootId ? session : null);
-        const syncRes = syncFromRootSessionEvents(rootId, rootSession);
-        currentState = syncRes.ok ? loadRootState(rootId).state : GO_GUARD_STATES.PLANNING;
+
+      try {
+        session =
+          exec?.session ??
+          agent?.session ??
+          (exec?.sessionId
+            ? (sessionsSvc?.get?.(exec.sessionId) ?? { id: exec.sessionId })
+            : agent?.id
+              ? (sessionsSvc?.get?.(agent.id) ?? { id: agent.id })
+              : undefined);
+        rootId = resolveRootSessionId(ctx, session, agent);
+        if (rootId) {
+          rootSession =
+            sessionsSvc?.get?.(rootId) ??
+            agentsSvc?.get?.(rootId)?.session ??
+            (session?.id === rootId ? session : null);
+          const syncRes = syncFromRootSessionEvents(rootId, rootSession);
+          if (syncRes.ok) {
+            const loaded = loadRootState(rootId);
+            rootState = {
+              state: loaded.state,
+              pendingHandoffAutoExecute: loaded.pendingHandoffAutoExecute === true
+            };
+          }
+        }
+      } catch {
+        rootState = { state: GO_GUARD_STATES.PLANNING, pendingHandoffAutoExecute: false };
       }
 
-      if (currentState === GO_GUARD_STATES.EXECUTING) {
+      if (rootState.state === GO_GUARD_STATES.EXECUTING) {
         return next();
       }
 
+      const guidance = rootState.pendingHandoffAutoExecute
+        ? HANDOFF_AUTO_EXECUTE_GUIDANCE
+        : PLANNING_USER_GUIDANCE;
       const toolName = String(exec?.tool ?? exec?.name ?? exec?.toolName ?? "").trim();
 
       if (WRITE_TOOLS.has(toolName)) {
         const touchedPaths = extractTouchedPaths(toolName, exec?.arguments);
         if (touchedPaths.length === 0) {
           return buildBlockedResponse(
-            `当前处于方案确认阶段（PLANNING/${mode}），无法确定工具 "${toolName}" 的目标写入路径，暂不执行落盘。${PLANNING_USER_GUIDANCE}`
+            `当前处于方案确认阶段（PLANNING/${mode}），无法确定工具 "${toolName}" 的目标写入路径，暂不执行落盘。${guidance}`
           );
         }
 
@@ -1054,7 +1107,7 @@ export function apply(ctx, config = {}) {
 
         if (!allSafe) {
           return buildBlockedResponse(
-            `当前处于方案确认阶段（PLANNING/${mode}），暂不修改正式文件或非草稿目录（${touchedPaths.join(", ")}）。${PLANNING_USER_GUIDANCE}`
+            `当前处于方案确认阶段（PLANNING/${mode}），暂不修改正式文件或非草稿目录（${touchedPaths.join(", ")}）。${guidance}`
           );
         }
 
@@ -1073,7 +1126,7 @@ export function apply(ctx, config = {}) {
         const cmd = args?.command ?? args?.cmd ?? args?.script;
         if (!isReadOnlyShellCommand(cmd)) {
           return buildBlockedResponse(
-            `当前处于方案确认阶段（PLANNING/${mode}），工具 "${toolName}" 仅允许只读查看命令，暂不执行可能产生修改的命令。${PLANNING_USER_GUIDANCE}`
+            `当前处于方案确认阶段（PLANNING/${mode}），工具 "${toolName}" 仅允许只读查看命令，暂不执行可能产生修改的命令。${guidance}`
           );
         }
 
@@ -1082,7 +1135,7 @@ export function apply(ctx, config = {}) {
 
       if (TERMINAL_WRITE_TOOLS.has(toolName)) {
         return buildBlockedResponse(
-          `当前处于方案确认阶段（PLANNING/${mode}），暂不通过终端工具 "${toolName}" 创建或发送变更命令。${PLANNING_USER_GUIDANCE}`
+          `当前处于方案确认阶段（PLANNING/${mode}），暂不通过终端工具 "${toolName}" 创建或发送变更命令。${guidance}`
         );
       }
 

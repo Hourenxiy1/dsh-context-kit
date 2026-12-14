@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import * as handoffPlugin from "../src/handoff/index.js";
+import * as goGuardPlugin from "../src/go-guard/index.js";
+import { EVENT_READ_ERROR } from "../src/shared/go-intent.js";
 
 const DISALLOWED_PROTOCOL = "conversation" + "://";
 
@@ -1226,6 +1228,1203 @@ test("post-creation failures (attachSession/rename/pinSession getter/sessions.ge
     assert.throws(() =>
       assertMatchesOutputSchema(tool.output.schema, { status: "ok", pinned: "true", message: "bad" })
     );
+
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HANDOFF_PARENT_PROJECTION folds user/message source cleanly, validates schemas, and mounts with or without ctx.inject", async () => {
+  // 1. parseHandoffParentRecord positive & negative validation
+  assert.equal(handoffPlugin.parseHandoffParentRecord(null), null);
+  assert.deepEqual(
+    handoffPlugin.parseHandoffParentRecord({
+      parentSessionId: " sess-p1 ",
+      parentTitle: " 父标题 ",
+      handoffFile: " /tmp/h.md ",
+      mode: "handoff"
+    }),
+    {
+      parentSessionId: "sess-p1",
+      parentTitle: "父标题",
+      handoffFile: "/tmp/h.md",
+      mode: "handoff"
+    }
+  );
+  assert.throws(() => handoffPlugin.parseHandoffParentRecord("bad"));
+  assert.throws(() => handoffPlugin.parseHandoffParentRecord([]));
+  assert.throws(() => handoffPlugin.parseHandoffParentRecord({ parentSessionId: "" }));
+  assert.throws(() => handoffPlugin.parseHandoffParentRecord({ parentSessionId: "p", mode: "other" }));
+
+  // 2. Projection init/apply reference stability & wire schema
+  const proj = handoffPlugin.HANDOFF_PARENT_PROJECTION;
+  assert.equal(proj.key, "handoffParent");
+  assert.equal(proj.stateVersion, 1);
+  assert.equal(proj.wire.summary, true);
+
+  let state = proj.init();
+  assert.equal(state, null);
+  state = proj.apply(state, { type: "assistant/message", data: {} });
+  assert.equal(state, null);
+  state = proj.apply(state, { type: "user/message", data: { source: { kind: "user" } } });
+  assert.equal(state, null);
+
+  const folded = proj.apply(state, {
+    type: "user/message",
+    data: {
+      source: {
+        kind: "session-handoff",
+        form: "notice",
+        parentSessionId: "sess-root-1",
+        parentTitle: "阶段一窗口",
+        handoffFile: "_交接/h.md",
+        mode: "handoff"
+      }
+    }
+  });
+  assert.deepEqual(folded, {
+    parentSessionId: "sess-root-1",
+    parentTitle: "阶段一窗口",
+    handoffFile: "_交接/h.md",
+    mode: "handoff"
+  });
+  assert.equal(proj.stateSchema.parse(folded).parentSessionId, "sess-root-1");
+  assert.equal(proj.wire.viewSchema.parse(proj.wire.view(folded)).parentTitle, "阶段一窗口");
+
+  // Once settled, subsequent events preserve exact reference identity
+  const sameRef = proj.apply(folded, {
+    type: "user/message",
+    data: { source: { kind: "session-handoff", parentSessionId: "sess-other" } }
+  });
+  assert.equal(sameRef, folded);
+
+  // 3. Registration via ctx.inject(["sessionProjections"], ...) and disposal
+  const registeredDefs = [];
+  let projDisposed = 0;
+  const envWithInject = createMockDshEnv();
+  const projSvc = {
+    register(def) {
+      registeredDefs.push(def);
+      const release = () => {
+        projDisposed += 1;
+      };
+      return Object.assign(release, {
+        then: (fn) => Promise.resolve({ dispose: release }).then(fn),
+        catch: () => {},
+        finally: () => {}
+      });
+    }
+  };
+  envWithInject.ctx.inject = (deps, cb) => {
+    assert.deepEqual(deps, ["sessionProjections"]);
+    return cb({
+      get: (name) => (name === "sessionProjections" ? projSvc : undefined)
+    });
+  };
+  handoffPlugin.apply(envWithInject.ctx, { lineageFile: join(tmpdir(), "unused-proj.json") });
+  assert.deepEqual(
+    registeredDefs.map((d) => d.key),
+    ["handoffParent", "handoffChildren"]
+  );
+  envWithInject.ctx.emit("dispose");
+  assert.equal(projDisposed, 2);
+
+  // 4. Fallback registration without ctx.inject (using ctx.get("sessionProjections"))
+  const fallbackDefs = [];
+  let fallbackDisposed = 0;
+  const envDirect = createMockDshEnv();
+  const origGet = envDirect.ctx.get.bind(envDirect.ctx);
+  envDirect.ctx.get = (name) =>
+    name === "sessionProjections"
+      ? {
+          register(def) {
+            fallbackDefs.push(def);
+            return () => {
+              fallbackDisposed += 1;
+            };
+          }
+        }
+      : origGet(name);
+  handoffPlugin.apply(envDirect.ctx, { lineageFile: join(tmpdir(), "unused-proj2.json") });
+  assert.deepEqual(
+    fallbackDefs.map((d) => d.key),
+    ["handoffParent", "handoffChildren"]
+  );
+  envDirect.ctx.emit("dispose");
+  assert.equal(fallbackDisposed, 2);
+
+  // 5. Async Promise<() => void> registration: both settled-before-dispose and disposed-before-settle
+  {
+    let asyncDisposed = 0;
+    const envAsync = createMockDshEnv();
+    const origGetAsync = envAsync.ctx.get.bind(envAsync.ctx);
+    envAsync.ctx.get = (name) =>
+      name === "sessionProjections"
+        ? {
+            register() {
+              return Promise.resolve(() => {
+                asyncDisposed += 1;
+              });
+            }
+          }
+        : origGetAsync(name);
+    handoffPlugin.apply(envAsync.ctx, { lineageFile: join(tmpdir(), "unused-proj3.json") });
+    await Promise.resolve();
+    envAsync.ctx.emit("dispose");
+    assert.equal(asyncDisposed, 2);
+  }
+  {
+    let lateDisposed = 0;
+    const resolvers = [];
+    const envLate = createMockDshEnv();
+    const origGetLate = envLate.ctx.get.bind(envLate.ctx);
+    envLate.ctx.get = (name) =>
+      name === "sessionProjections"
+        ? {
+            register() {
+              return new Promise((r) => {
+                resolvers.push(r);
+              });
+            }
+          }
+        : origGetLate(name);
+    handoffPlugin.apply(envLate.ctx, { lineageFile: join(tmpdir(), "unused-proj4.json") });
+    assert.equal(resolvers.length, 2);
+    envLate.ctx.emit("dispose");
+    assert.equal(lateDisposed, 0);
+    for (const r of resolvers) {
+      r(() => {
+        lateDisposed += 1;
+      });
+    }
+    await Promise.resolve();
+    assert.equal(lateDisposed, 2);
+  }
+
+  // 6. Async Promise<{ dispose() }> registration: both settled-before-dispose and disposed-before-settle
+  {
+    let objDisposed = 0;
+    const envObj = createMockDshEnv();
+    const origGetObj = envObj.ctx.get.bind(envObj.ctx);
+    envObj.ctx.get = (name) =>
+      name === "sessionProjections"
+        ? {
+            register() {
+              return Promise.resolve({
+                dispose() {
+                  objDisposed += 1;
+                }
+              });
+            }
+          }
+        : origGetObj(name);
+    handoffPlugin.apply(envObj.ctx, { lineageFile: join(tmpdir(), "unused-proj5.json") });
+    await Promise.resolve();
+    envObj.ctx.emit("dispose");
+    assert.equal(objDisposed, 2);
+  }
+  {
+    let lateObjDisposed = 0;
+    const objResolvers = [];
+    const envLateObj = createMockDshEnv();
+    const origGetLateObj = envLateObj.ctx.get.bind(envLateObj.ctx);
+    envLateObj.ctx.get = (name) =>
+      name === "sessionProjections"
+        ? {
+            register() {
+              return new Promise((r) => {
+                objResolvers.push(r);
+              });
+            }
+          }
+        : origGetLateObj(name);
+    handoffPlugin.apply(envLateObj.ctx, { lineageFile: join(tmpdir(), "unused-proj6.json") });
+    assert.equal(objResolvers.length, 2);
+    envLateObj.ctx.emit("dispose");
+    assert.equal(lateObjDisposed, 0);
+    for (const r of objResolvers) {
+      r({
+        dispose() {
+          lateObjDisposed += 1;
+        }
+      });
+    }
+    await Promise.resolve();
+    assert.equal(lateObjDisposed, 2);
+  }
+});
+
+test("presentationMeta always returns lossless JSON and autoSwitch: false suppresses host uiWorkspace.openSession", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-v11-"));
+  try {
+    const wsA = join(dir, "ws-a");
+    const wsB = join(dir, "ws-b");
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+
+    const handoffFile = join(wsA, "handoff.md");
+    writeFileSync(handoffFile, "# v1.1 Meta Test\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const curSess = { id: "sess-v11", title: "当前调试窗", header: { cwd: wsA } };
+    const curAgent = { id: "sess-v11", status: "running", session: curSess };
+    const env = createMockDshEnv({
+      workspaces: [
+        { id: "ws-a", path: wsA, sessionIds: ["sess-v11"] },
+        { id: "ws-b", path: wsB, sessionIds: [] }
+      ],
+      initialAgents: [curAgent],
+      initialSessions: [curSess],
+      withUiWorkspace: true
+    });
+
+    await handoffPlugin.apply(env.ctx, { lineageFile });
+    const tool = env.registeredTools[0];
+    assert.equal(typeof tool.output.presentationMeta, "function");
+
+    // 1. Same-workspace handoff with autoSwitch: false -> skips uiWorkspace.openSession
+    const noAutoRes = await tool.execute(
+      { title: "不自动跳转窗", handoffFile, autoSwitch: false },
+      { agent: curAgent }
+    );
+    assert.equal(noAutoRes.status, "ok");
+    assertMatchesOutputSchema(tool.output.schema, noAutoRes);
+    assert.equal(noAutoRes.autoSwitch, false);
+    assert.equal(noAutoRes.uiOpened, false);
+    assert.equal(noAutoRes.parentSessionId, "sess-v11");
+    assert.equal(noAutoRes.parentTitle, "当前调试窗");
+    assert.deepEqual(env.uiOpenCalls, []);
+    assert.ok(noAutoRes.message.includes("保持当前窗口不自动跳转"));
+
+    const noAutoMeta = tool.output.presentationMeta({}, noAutoRes);
+    assert.deepEqual(noAutoMeta, {
+      kind: "dsh-context-kit/handoff",
+      status: "ok",
+      mode: "handoff",
+      autoSwitch: false,
+      newSessionId: "new-sess-1",
+      title: "不自动跳转窗",
+      parentSessionId: "sess-v11",
+      parentTitle: "当前调试窗"
+    });
+    assert.equal(env.followupCalls[0].msg.source.parentSessionId, "sess-v11");
+    assert.equal(env.followupCalls[0].msg.source.parentTitle, "当前调试窗");
+    assert.equal(env.followupCalls[0].msg.source.handoffFile, handoffFile);
+    assert.equal(env.followupCalls[0].msg.source.mode, "handoff");
+
+    // 2. Cross-workspace dispatch defaults autoSwitch to false & does NOT openSession
+    const dispatchRes = await tool.execute(
+      { title: "跨区工单", handoffFile, mode: "dispatch", targetWorkspacePath: wsB },
+      { agent: curAgent }
+    );
+    assert.equal(dispatchRes.status, "ok");
+    assert.equal(dispatchRes.autoSwitch, false);
+    assert.equal(dispatchRes.uiOpened, false);
+    assert.deepEqual(env.uiOpenCalls, []);
+
+    const dispatchMeta = tool.output.presentationMeta({}, dispatchRes);
+    assert.equal(dispatchMeta.mode, "dispatch");
+    assert.equal(dispatchMeta.autoSwitch, false);
+    assert.equal(dispatchMeta.newSessionId, "new-sess-2");
+
+    // 3. Same-workspace handoff when host uiWorkspace.openSession succeeds -> res.autoSwitch=true, presentationMeta.autoSwitch=false (prevents double jump)
+    const hostJumpRes = await tool.execute(
+      { title: "宿主直跳", handoffFile },
+      { agent: curAgent }
+    );
+    assert.equal(hostJumpRes.status, "ok");
+    assert.equal(hostJumpRes.autoSwitch, true);
+    assert.equal(hostJumpRes.uiOpened, true);
+    assert.deepEqual(env.uiOpenCalls, ["new-sess-3"]);
+    const hostJumpMeta = tool.output.presentationMeta({}, hostJumpRes);
+    assert.equal(hostJumpMeta.autoSwitch, false);
+
+    // 4. Error & conflict presentationMeta never return undefined
+    const errMeta = tool.output.presentationMeta({}, { status: "error", message: "boom" });
+    assert.deepEqual(errMeta, {
+      kind: "dsh-context-kit/handoff",
+      status: "error",
+      autoSwitch: false
+    });
+    const conflictMeta = tool.output.presentationMeta({}, { status: "conflict", conflicts: [], message: "busy" });
+    assert.deepEqual(conflictMeta, {
+      kind: "dsh-context-kit/handoff",
+      status: "conflict",
+      autoSwitch: false
+    });
+
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("session_handoff DSL exposes autoExecute/autoExecuteDowngraded and defaults to read-only prewarm", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-auto-dsl-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# DSL check\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    let capturedRawSpec = null;
+    const curSess = {
+      id: "sess-dsl",
+      header: { cwd: dir },
+      events: [
+        {
+          seq: 0,
+          type: "user/message",
+          data: { content: [{ type: "text", text: "先热切" }], source: { kind: "user" } }
+        }
+      ]
+    };
+    const curAgent = { id: "sess-dsl", status: "running", session: curSess };
+    const env = createMockDshEnv({
+      workspaces: [{ id: "ws-dsl", path: dir, sessionIds: ["sess-dsl"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess]
+    });
+
+    handoffPlugin.apply(env.ctx, {
+      lineageFile,
+      defineTool(spec) {
+        capturedRawSpec = spec;
+        return handoffPlugin.fallbackDefineTool(spec);
+      }
+    });
+    assert.equal(capturedRawSpec.parameters.autoExecute.type, "boolean");
+    assert.equal(capturedRawSpec.parameters.autoExecute.default, false);
+    assert.equal(capturedRawSpec.output.schema.properties.autoExecute.type, "boolean");
+    assert.equal(capturedRawSpec.output.schema.properties.autoExecuteDowngraded.type, "boolean");
+
+    const tool = env.registeredTools[0];
+    const res = await tool.execute({ title: "默认只读", handoffFile }, { agent: curAgent });
+    assert.equal(res.status, "ok");
+    assertMatchesOutputSchema(tool.output.schema, res);
+    assert.equal(res.autoExecute, false);
+    assert.equal(res.autoExecuteDowngraded, false);
+    assert.equal(env.followupCalls[0].msg.source.autoExecute, undefined);
+    assert.equal(env.followupCalls[0].msg.source.authorizedByParentSessionId, undefined);
+    assert.ok(env.followupCalls[0].msg.content[0].text.includes("[只读预热 / READ-ONLY PREWARM]"));
+
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("session_handoff authorizes autoExecute under Rule A and Rule B with server dual-key source", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-auto-allow-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Auto execute plan\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const ruleAPhrases = ["热切新窗开工", "热切开工", "换窗直接执行", "热切过去按方案执行"];
+    for (let i = 0; i < ruleAPhrases.length; i++) {
+      const sid = `sess-rule-a-${i}`;
+      const curSess = {
+        id: sid,
+        title: `Rule A 原窗 ${i}`,
+        header: { cwd: dir },
+        events: [
+          {
+            seq: 0,
+            type: "user/message",
+            data: { content: [{ type: "text", text: ruleAPhrases[i] }], source: { kind: "user" } }
+          }
+        ]
+      };
+      const curAgent = { id: sid, status: "running", session: curSess };
+      const env = createMockDshEnv({
+        workspaces: [{ id: `ws-a-${i}`, path: dir, sessionIds: [sid] }],
+        initialAgents: [curAgent],
+        initialSessions: [curSess]
+      });
+      handoffPlugin.apply(env.ctx, { lineageFile });
+      const tool = env.registeredTools[0];
+      const res = await tool.execute(
+        { title: `直开窗-${i}`, handoffFile, autoExecute: true },
+        { agent: curAgent }
+      );
+      assert.equal(res.status, "ok");
+      assertMatchesOutputSchema(tool.output.schema, res);
+      assert.equal(res.autoExecute, true, `expected Rule A pass for: ${ruleAPhrases[i]}`);
+      assert.equal(res.autoExecuteDowngraded, false);
+      const src = env.followupCalls[0].msg.source;
+      assert.equal(src.kind, "session-handoff");
+      assert.equal(src.form, "notice");
+      assert.equal(src.autoExecute, true);
+      assert.equal(src.parentSessionId, sid);
+      assert.equal(src.authorizedByParentSessionId, sid);
+      const prompt = env.followupCalls[0].msg.content[0].text;
+      assert.ok(prompt.includes("[热切直接开工 / HANDOFF AUTO-EXECUTE]"));
+      assert.ok(prompt.includes("追加时分后缀"));
+      assert.ok(res.message.includes("直接开工"));
+      env.ctx.emit("dispose");
+    }
+
+    const ruleBTexts = [
+      "水位高了，换窗继续",
+      "换个干净窗口接着",
+      "直接干",
+      "直接做吧"
+    ];
+    for (let i = 0; i < ruleBTexts.length; i++) {
+      const sid = `sess-rule-b-${i}`;
+      const curSess = {
+        id: sid,
+        header: { cwd: dir },
+        events: [
+          {
+            seq: 0,
+            type: "user/message",
+            data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } }
+          },
+          {
+            seq: 1,
+            type: "user/message",
+            data: { content: [{ type: "text", text: ruleBTexts[i] }], source: { kind: "user" } }
+          }
+        ]
+      };
+      const curAgent = { id: sid, status: "running", session: curSess };
+      const env = createMockDshEnv({
+        workspaces: [{ id: `ws-b-${i}`, path: dir, sessionIds: [sid] }],
+        initialAgents: [curAgent],
+        initialSessions: [curSess]
+      });
+      handoffPlugin.apply(env.ctx, { lineageFile });
+      const res = await env.registeredTools[0].execute(
+        { title: `续做窗-${i}`, handoffFile, autoExecute: true },
+        { agent: curAgent }
+      );
+      assert.equal(res.status, "ok");
+      assert.equal(res.autoExecute, true, `expected Rule B pass for: ${ruleBTexts[i]}`);
+      assert.equal(res.autoExecuteDowngraded, false);
+      env.ctx.emit("dispose");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("session_handoff strictly downgrades unauthorized autoExecute requests to read-only prewarm", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-auto-deny-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Unauthorized test\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const negativeScenarios = [
+      {
+        label: "only 先热切",
+        events: [{ seq: 0, type: "user/message", data: { content: [{ type: "text", text: "先热切" }], source: { kind: "user" } } }]
+      },
+      {
+        label: "question 能不能热切开工？",
+        events: [{ seq: 0, type: "user/message", data: { content: [{ type: "text", text: "能不能热切开工？" }], source: { kind: "user" } } }]
+      },
+      {
+        label: "negated 先别开工",
+        events: [{ seq: 0, type: "user/message", data: { content: [{ type: "text", text: "先别开工" }], source: { kind: "user" } } }]
+      },
+      {
+        label: "negated 不要直接执行",
+        events: [{ seq: 0, type: "user/message", data: { content: [{ type: "text", text: "不要直接执行" }], source: { kind: "user" } } }]
+      },
+      {
+        label: "system instructions mentioning 开工",
+        events: [
+          {
+            seq: 0,
+            type: "user/message",
+            data: { content: [{ type: "text", text: "回复「开工」再落盘" }], source: { kind: "agent-instructions", form: "instructions" } }
+          }
+        ]
+      },
+      {
+        label: "prior EXECUTING followed by 先热切",
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } } },
+          { seq: 1, type: "user/message", data: { content: [{ type: "text", text: "先热切" }], source: { kind: "user" } } }
+        ]
+      },
+      {
+        label: "EXECUTING then 暂停 then 换窗继续",
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } } },
+          { seq: 1, type: "user/message", data: { content: [{ type: "text", text: "暂停" }], source: { kind: "user" } } },
+          { seq: 2, type: "user/message", data: { content: [{ type: "text", text: "换窗继续" }], source: { kind: "user" } } }
+        ]
+      },
+      {
+        label: "EXECUTING then continuation mixed with 只读待命",
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } } },
+          { seq: 1, type: "user/message", data: { content: [{ type: "text", text: "换窗继续，先只读待命" }], source: { kind: "user" } } }
+        ]
+      },
+      {
+        label: "EXECUTING then 换窗继续 then 继续",
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } } },
+          { seq: 1, type: "user/message", data: { content: [{ type: "text", text: "换窗继续" }], source: { kind: "user" } } },
+          { seq: 2, type: "user/message", data: { content: [{ type: "text", text: "继续" }], source: { kind: "user" } } }
+        ]
+      },
+      {
+        label: "explicit stay in current window 不用热切，就在本窗开工",
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "不用热切，就在本窗开工" }], source: { kind: "user" } } }
+        ]
+      },
+      {
+        label: "explicit stay 留在当前窗口开工",
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "留在当前窗口开工" }], source: { kind: "user" } } }
+        ]
+      },
+      {
+        label: "热切开工，改成只读待命",
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "热切开工，改成只读待命" }], source: { kind: "user" } } }
+        ]
+      },
+      {
+        label: "EXECUTING then continuation question",
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } } },
+          { seq: 1, type: "user/message", data: { content: [{ type: "text", text: "换窗继续吗？" }], source: { kind: "user" } } }
+        ]
+      },
+      {
+        label: "auto-executed session without genuine human message",
+        events: [
+          {
+            seq: 0,
+            type: "user/message",
+            data: {
+              content: [{ type: "text", text: "auto execute" }],
+              source: {
+                kind: "session-handoff",
+                form: "notice",
+                parentSessionId: "grandparent",
+                authorizedByParentSessionId: "grandparent",
+                autoExecute: true
+              }
+            }
+          }
+        ]
+      },
+      {
+        label: "unreadable events getter",
+        customSession(sid) {
+          return {
+            id: sid,
+            header: { cwd: dir },
+            get events() {
+              throw new Error("boom");
+            }
+          };
+        }
+      },
+      {
+        label: "eventAt read failure",
+        customSession(sid) {
+          return {
+            id: sid,
+            header: { cwd: dir },
+            seq: 2,
+            eventAt(idx) {
+              if (idx === 1) throw new Error("transient read err");
+              return { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "开工" }], source: { kind: "user" } } };
+            }
+          };
+        }
+      }
+    ];
+
+    for (let i = 0; i < negativeScenarios.length; i++) {
+      const sc = negativeScenarios[i];
+      const sid = `sess-deny-${i}`;
+      const curSess = sc.customSession
+        ? sc.customSession(sid)
+        : { id: sid, header: { cwd: dir }, events: sc.events };
+      const curAgent = { id: sid, status: "running", session: curSess };
+      const env = createMockDshEnv({
+        workspaces: [{ id: `ws-d-${i}`, path: dir, sessionIds: [sid] }],
+        initialAgents: [curAgent],
+        initialSessions: [curSess]
+      });
+      handoffPlugin.apply(env.ctx, { lineageFile });
+      const tool = env.registeredTools[0];
+      const res = await tool.execute(
+        { title: `降级窗-${i}`, handoffFile, autoExecute: true },
+        { agent: curAgent }
+      );
+      assert.equal(res.status, "ok", sc.label);
+      assertMatchesOutputSchema(tool.output.schema, res);
+      assert.equal(res.autoExecute, false, `must downgrade: ${sc.label}`);
+      assert.equal(res.autoExecuteDowngraded, true, `must flag downgrade: ${sc.label}`);
+      assert.equal(env.followupCalls[0].msg.source.autoExecute, undefined, sc.label);
+      assert.equal(env.followupCalls[0].msg.source.authorizedByParentSessionId, undefined, sc.label);
+      assert.ok(env.followupCalls[0].msg.content[0].text.includes("[只读预热 / READ-ONLY PREWARM]"), sc.label);
+      assert.ok(res.message.includes("降级"), sc.label);
+      env.ctx.emit("dispose");
+    }
+
+    assert.equal(typeof EVENT_READ_ERROR, "symbol");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("end-to-end handoff + go-guard: authorized autoExecute unlocks new window writes and STOP re-locks; downgraded stays PLANNING", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-e2e-gg-"));
+  try {
+    const handoffFile = join(dir, "_交接", "plan.md");
+    mkdirSync(join(dir, "_交接"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(handoffFile, "# E2E Plan\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+    const stateDir = join(dir, "go-guard-state");
+
+    const parentAllow = {
+      id: "parent-allow",
+      header: { cwd: dir },
+      events: [
+        { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "热切新窗开工" }], source: { kind: "user" } } }
+      ]
+    };
+    const parentDeny = {
+      id: "parent-deny",
+      header: { cwd: dir },
+      events: [
+        { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "先热切" }], source: { kind: "user" } } }
+      ]
+    };
+    const agentAllow = { id: "parent-allow", status: "running", session: parentAllow };
+    const agentDeny = { id: "parent-deny", status: "running", session: parentDeny };
+
+    const env = createMockDshEnv({
+      workspaces: [{ id: "ws-e2e", path: dir, sessionIds: ["parent-allow", "parent-deny"] }],
+      initialAgents: [agentAllow, agentDeny],
+      initialSessions: [parentAllow, parentDeny]
+    });
+
+    const toolExecuteHandlers = [];
+    const origOn = env.ctx.on.bind(env.ctx);
+    env.ctx.on = (ev, handler, opts) => {
+      if (ev === "tools/execute") {
+        toolExecuteHandlers.push(handler);
+      }
+      return origOn(ev, handler, opts);
+    };
+    const runToolsExecute = async (exec) => {
+      let idx = 0;
+      const run = async () => {
+        if (idx >= toolExecuteHandlers.length) return { ok: true, passedThrough: true };
+        return toolExecuteHandlers[idx++](exec, run);
+      };
+      return run();
+    };
+
+    handoffPlugin.apply(env.ctx, { lineageFile });
+    goGuardPlugin.apply(env.ctx, { mode: "balanced", stateDir });
+    const tool = env.registeredTools[0];
+
+    // 0. Parent receiving "热切新窗开工" MUST still be blocked from writing formal files directly,
+    //    while allowed to write _交接/ and call session_handoff
+    env.ctx.emit("session/event", parentAllow, parentAllow.events[0]);
+    const parentWriteBlocked = await runToolsExecute({
+      session: parentAllow,
+      tool: "write",
+      arguments: { path: "src/app.js", content: "should-not-write-in-parent" }
+    });
+    assert.equal(parentWriteBlocked?.error?.info?.code, "GO_GUARD_BLOCKED");
+    assert.ok(parentWriteBlocked.error.message.includes("session_handoff"));
+
+    const parentSafeDoc = await runToolsExecute({
+      session: parentAllow,
+      tool: "write",
+      arguments: { path: "_交接/plan.md", content: "# E2E Plan\n" }
+    });
+    assert.equal(parentSafeDoc.passedThrough, true);
+
+    // 1. Authorized autoExecute unlocks new window immediately, then human STOP re-locks it
+    const okRes = await tool.execute(
+      { title: "授权直开新窗", handoffFile, autoExecute: true },
+      { agent: agentAllow }
+    );
+    assert.equal(okRes.autoExecute, true);
+    const newSess1 = env.sessionsMap.get(okRes.newSessionId);
+    newSess1.events = [
+      {
+        seq: 0,
+        type: "user/message",
+        data: env.followupCalls[0].msg
+      }
+    ];
+    env.ctx.emit("session/event", newSess1, newSess1.events[0]);
+
+    const writeAllowed = await runToolsExecute({
+      session: newSess1,
+      tool: "write",
+      arguments: { path: "src/app.js", content: "updated" }
+    });
+    assert.equal(writeAllowed.passedThrough, true);
+
+    const stopEv = {
+      seq: 1,
+      type: "user/message",
+      data: { content: [{ type: "text", text: "暂停" }], source: { kind: "user" } }
+    };
+    newSess1.events.push(stopEv);
+    env.ctx.emit("session/event", newSess1, stopEv);
+    const writeBlockedAfterStop = await runToolsExecute({
+      session: newSess1,
+      tool: "write",
+      arguments: { path: "src/app.js", content: "stopped" }
+    });
+    assert.equal(writeBlockedAfterStop?.error?.info?.code, "GO_GUARD_BLOCKED");
+
+    // 2. Downgraded handoff keeps new window in PLANNING
+    const denyRes = await tool.execute(
+      { title: "越权降级新窗", handoffFile, autoExecute: true },
+      { agent: agentDeny }
+    );
+    assert.equal(denyRes.autoExecute, false);
+    assert.equal(denyRes.autoExecuteDowngraded, true);
+    const newSess2 = env.sessionsMap.get(denyRes.newSessionId);
+    newSess2.events = [
+      {
+        seq: 0,
+        type: "user/message",
+        data: env.followupCalls[1].msg
+      }
+    ];
+    env.ctx.emit("session/event", newSess2, newSess2.events[0]);
+
+    const writeBlockedDowngraded = await runToolsExecute({
+      session: newSess2,
+      tool: "write",
+      arguments: { path: "src/app.js", content: "blocked" }
+    });
+    assert.equal(writeBlockedDowngraded?.error?.info?.code, "GO_GUARD_BLOCKED");
+
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("deferred archive fallback timer survives transient agentsSvc.get error and archives once idle", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-timer-err-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Timer fault tolerance\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const curSess = { id: "sess-timer-err", header: { cwd: dir } };
+    const curAgent = { id: "sess-timer-err", status: "running", session: curSess };
+    const env = createMockDshEnv({
+      workspaces: [{ id: "ws-te", path: dir, sessionIds: ["sess-timer-err"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess]
+    });
+
+    let shouldThrow = true;
+    const origGet = env.ctx.get("agents").get;
+    env.ctx.get("agents").get = (id) => {
+      if (id === "sess-timer-err" && shouldThrow) {
+        throw new Error("transient agentsSvc error");
+      }
+      return origGet(id);
+    };
+
+    handoffPlugin.apply(env.ctx, { lineageFile, archiveFallbackMs: 20 });
+    const res = await env.registeredTools[0].execute(
+      { title: "定时器异常容错", handoffFile, archiveCurrent: true },
+      { agent: curAgent }
+    );
+    assert.equal(res.status, "ok");
+    assert.equal(res.archiveScheduled, true);
+
+    await new Promise((r) => setTimeout(r, 35));
+    assert.deepEqual(env.archiveCalls, []);
+
+    shouldThrow = false;
+    curAgent.status = "idle";
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(env.archiveCalls, ["sess-timer-err"]);
+
+    env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("authorized autoExecute with missing or throwing followup reports prewarmed:false, autoExecute:false, autoExecuteDowngraded:false; non-string sessionId omits parentSessionId", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-r2-edge-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# R2 Edge\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    // 1. Authorized parent, but newAgent.followup is missing
+    {
+      const curSess = {
+        id: "sess-no-followup",
+        header: { cwd: dir },
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "热切新窗开工" }], source: { kind: "user" } } }
+        ]
+      };
+      const curAgent = { id: "sess-no-followup", status: "running", session: curSess };
+      const env = createMockDshEnv({
+        workspaces: [{ id: "ws-nf", path: dir, sessionIds: ["sess-no-followup"] }],
+        initialAgents: [curAgent],
+        initialSessions: [curSess]
+      });
+      const origCreate = env.ctx.get("agents").create;
+      env.ctx.get("agents").create = async (opts) => {
+        const created = await origCreate(opts);
+        delete created.agent.followup;
+        return created;
+      };
+      handoffPlugin.apply(env.ctx, { lineageFile });
+      const tool = env.registeredTools[0];
+      const res = await tool.execute({ title: "无入队接口", handoffFile, autoExecute: true }, { agent: curAgent });
+      assert.equal(res.status, "ok");
+      assertMatchesOutputSchema(tool.output.schema, res);
+      assert.equal(res.prewarmed, false);
+      assert.equal(res.autoExecute, false);
+      assert.equal(res.autoExecuteDowngraded, false);
+      assert.ok(res.message.includes("未自动解锁"));
+      env.ctx.emit("dispose");
+    }
+
+    // 2. Authorized parent, but newAgent.followup throws synchronously
+    {
+      const curSess = {
+        id: "sess-throw-followup",
+        header: { cwd: dir },
+        events: [
+          { seq: 0, type: "user/message", data: { content: [{ type: "text", text: "热切开工" }], source: { kind: "user" } } }
+        ]
+      };
+      const curAgent = { id: "sess-throw-followup", status: "running", session: curSess };
+      const env = createMockDshEnv({
+        workspaces: [{ id: "ws-tf", path: dir, sessionIds: ["sess-throw-followup"] }],
+        initialAgents: [curAgent],
+        initialSessions: [curSess]
+      });
+      const origCreate = env.ctx.get("agents").create;
+      env.ctx.get("agents").create = async (opts) => {
+        const created = await origCreate(opts);
+        created.agent.followup = () => {
+          throw new Error("sync enqueue fail");
+        };
+        return created;
+      };
+      handoffPlugin.apply(env.ctx, { lineageFile });
+      const tool = env.registeredTools[0];
+      const res = await tool.execute({ title: "入队抛错", handoffFile, autoExecute: true }, { agent: curAgent });
+      assert.equal(res.status, "ok");
+      assertMatchesOutputSchema(tool.output.schema, res);
+      assert.equal(res.prewarmed, false);
+      assert.equal(res.autoExecute, false);
+      assert.equal(res.autoExecuteDowngraded, false);
+      assert.ok(res.message.includes("未自动解锁"));
+      env.ctx.emit("dispose");
+    }
+
+    // 3. Non-string sessionId (e.g. number 123) omits parentSessionId and passes strict output schema
+    {
+      const env = createMockDshEnv({
+        workspaces: [{ id: "ws-num", path: dir, sessionIds: [] }],
+        withUiWorkspace: false
+      });
+      handoffPlugin.apply(env.ctx, { lineageFile });
+      const tool = env.registeredTools[0];
+      const res = await tool.execute({ title: "数字ID防呆", handoffFile }, { sessionId: 123, cwd: dir });
+      assert.equal(res.status, "ok");
+      assert.equal(Object.hasOwn(res, "parentSessionId"), false);
+      assertMatchesOutputSchema(tool.output.schema, res);
+      env.ctx.emit("dispose");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HANDOFF_CHILDREN_PROJECTION validates schemas, folds handoff/dispatch events, deduplicates, caps at 30, and isolates register errors", () => {
+  // 1. parseHandoffChildrenRecord positive & negative validation
+  assert.deepEqual(handoffPlugin.parseHandoffChildrenRecord([]), []);
+  assert.deepEqual(
+    handoffPlugin.parseHandoffChildrenRecord([
+      { sessionId: " sess-c1 ", title: " 第一子窗 ", mode: "handoff", time: 100 },
+      { sessionId: " sess-c2 ", title: "   ", mode: "dispatch", time: 200 },
+      { sessionId: "sess-c1", title: " 第一子窗(更新) ", mode: "handoff", time: 300 }
+    ]),
+    [
+      { sessionId: "sess-c2", mode: "dispatch", time: 200 },
+      { sessionId: "sess-c1", title: "第一子窗(更新)", mode: "handoff", time: 300 }
+    ]
+  );
+
+  // Caps to latest 30 entries
+  const overLimit = Array.from({ length: 35 }, (_, i) => ({
+    sessionId: `sess-cap-${i + 1}`,
+    mode: i % 2 === 0 ? "handoff" : "dispatch",
+    time: i + 1
+  }));
+  const parsedCapped = handoffPlugin.parseHandoffChildrenRecord(overLimit);
+  assert.equal(parsedCapped.length, 30);
+  assert.equal(parsedCapped[0].sessionId, "sess-cap-6");
+  assert.equal(parsedCapped[29].sessionId, "sess-cap-35");
+
+  assert.throws(() => handoffPlugin.parseHandoffChildrenRecord(null));
+  assert.throws(() => handoffPlugin.parseHandoffChildrenRecord("bad"));
+  assert.throws(() => handoffPlugin.parseHandoffChildrenRecord([null]));
+  assert.throws(() => handoffPlugin.parseHandoffChildrenRecord([{ sessionId: "" }]));
+  assert.throws(() => handoffPlugin.parseHandoffChildrenRecord([{ sessionId: "c1", title: 123 }]));
+  assert.throws(() => handoffPlugin.parseHandoffChildrenRecord([{ sessionId: "c1", mode: "other" }]));
+  assert.throws(() => handoffPlugin.parseHandoffChildrenRecord([{ sessionId: "c1", time: -1 }]));
+  assert.throws(() => handoffPlugin.parseHandoffChildrenRecord([{ sessionId: "c1", time: Number.NaN }]));
+
+  // 2. HANDOFF_CHILDREN_PROJECTION init/apply & reference stability
+  const proj = handoffPlugin.HANDOFF_CHILDREN_PROJECTION;
+  assert.equal(proj.key, "handoffChildren");
+  assert.equal(proj.stateVersion, 1);
+  assert.equal(proj.wire.summary, true);
+
+  let state = proj.init();
+  assert.deepEqual(state, []);
+
+  // Ignored events preserve exact reference identity
+  assert.equal(proj.apply(state, { type: "user/message", data: {} }), state);
+  assert.equal(
+    proj.apply(state, {
+      type: "tool/result",
+      time: 10,
+      data: {
+        message: { isError: true },
+        meta: { kind: "dsh-context-kit/handoff", status: "ok", newSessionId: "sess-err" }
+      }
+    }),
+    state
+  );
+  assert.equal(
+    proj.apply(state, {
+      type: "tool/result",
+      time: 11,
+      data: {
+        message: { isError: false },
+        meta: { kind: "other-plugin", status: "ok", newSessionId: "sess-other" }
+      }
+    }),
+    state
+  );
+  assert.equal(
+    proj.apply(state, {
+      type: "tool/result",
+      time: 12,
+      data: {
+        message: { isError: false },
+        meta: { kind: "dsh-context-kit/handoff", status: "error", newSessionId: "sess-fail" }
+      }
+    }),
+    state
+  );
+  assert.equal(
+    proj.apply(state, {
+      type: "tool/result",
+      time: 13,
+      data: {
+        message: { isError: false },
+        meta: {
+          kind: "dsh-context-kit/handoff",
+          status: "ok",
+          parentSessionId: "sess-self",
+          newSessionId: "sess-self"
+        }
+      }
+    }),
+    state
+  );
+
+  // Fold mixed handoff + dispatch events
+  state = proj.apply(state, {
+    type: "tool/result",
+    time: 1000,
+    data: {
+      message: { isError: false },
+      meta: {
+        kind: "dsh-context-kit/handoff",
+        status: "ok",
+        mode: "handoff",
+        newSessionId: "sess-child-1",
+        title: "阶段二窗口"
+      }
+    }
+  });
+  state = proj.apply(state, {
+    type: "tool/result",
+    time: 2000,
+    data: {
+      message: { isError: false },
+      meta: {
+        kind: "dsh-context-kit/handoff",
+        status: "ok",
+        mode: "dispatch",
+        newSessionId: "sess-child-2",
+        title: "子工单A"
+      }
+    }
+  });
+  assert.deepEqual(state, [
+    { sessionId: "sess-child-1", title: "阶段二窗口", mode: "handoff", time: 1000 },
+    { sessionId: "sess-child-2", title: "子工单A", mode: "dispatch", time: 2000 }
+  ]);
+
+  // Idempotent update on trailing item keeps exact reference
+  const sameTrailing = proj.apply(state, {
+    type: "tool/result",
+    time: 2000,
+    data: {
+      message: { isError: false },
+      meta: {
+        kind: "dsh-context-kit/handoff",
+        status: "ok",
+        mode: "dispatch",
+        newSessionId: "sess-child-2",
+        title: "子工单A"
+      }
+    }
+  });
+  assert.equal(sameTrailing, state);
+
+  // Updating earlier item moves it to end and merges missing title
+  state = proj.apply(state, {
+    type: "tool/result",
+    time: 3000,
+    data: {
+      message: { isError: false },
+      meta: {
+        kind: "dsh-context-kit/handoff",
+        status: "ok",
+        mode: "handoff",
+        newSessionId: "sess-child-1"
+      }
+    }
+  });
+  assert.deepEqual(state, [
+    { sessionId: "sess-child-2", title: "子工单A", mode: "dispatch", time: 2000 },
+    { sessionId: "sess-child-1", title: "阶段二窗口", mode: "handoff", time: 3000 }
+  ]);
+  assert.equal(proj.stateSchema.parse(state).length, 2);
+  assert.equal(proj.wire.viewSchema.parse(proj.wire.view(state))[1].sessionId, "sess-child-1");
+
+  // Exceeding 30 items retains newest 30
+  let bigState = proj.init();
+  for (let i = 1; i <= 35; i++) {
+    bigState = proj.apply(bigState, {
+      type: "tool/result",
+      time: i * 100,
+      data: {
+        message: { isError: false },
+        meta: {
+          kind: "dsh-context-kit/handoff",
+          status: "ok",
+          mode: i % 2 === 0 ? "dispatch" : "handoff",
+          newSessionId: `sess-many-${i}`,
+          title: `任务${i}`
+        }
+      }
+    });
+  }
+  assert.equal(bigState.length, 30);
+  assert.equal(bigState[0].sessionId, "sess-many-6");
+  assert.equal(bigState[29].sessionId, "sess-many-35");
+
+  // 3. Partial projection registration failure does not block the other projection
+  let survivingDisposed = 0;
+  const survivingKeys = [];
+  const envPartial = createMockDshEnv();
+  const origGet = envPartial.ctx.get.bind(envPartial.ctx);
+  envPartial.ctx.get = (name) =>
+    name === "sessionProjections"
+      ? {
+          register(def) {
+            if (def.key === "handoffParent") {
+              throw new Error("simulated register error");
+            }
+            survivingKeys.push(def.key);
+            return () => {
+              survivingDisposed += 1;
+            };
+          }
+        }
+      : origGet(name);
+  handoffPlugin.apply(envPartial.ctx, { lineageFile: join(tmpdir(), "unused-partial.json") });
+  assert.deepEqual(survivingKeys, ["handoffChildren"]);
+  envPartial.ctx.emit("dispose");
+  assert.equal(survivingDisposed, 1);
+});
+
+test("session_handoff re-verifies parent autoExecute auth before followup and downgrades if paused mid-flight", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-recheck-"));
+  try {
+    const handoffFile = join(dir, "handoff.md");
+    writeFileSync(handoffFile, "# Recheck plan\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    const curSess = {
+      id: "sess-recheck",
+      title: "异步暂停竞态原窗",
+      header: { cwd: dir },
+      events: [
+        {
+          seq: 0,
+          type: "user/message",
+          data: { content: [{ type: "text", text: "热切开工" }], source: { kind: "user" } }
+        }
+      ]
+    };
+    const curAgent = { id: "sess-recheck", status: "running", session: curSess };
+    const env = createMockDshEnv({
+      workspaces: [{ id: "ws-recheck", path: dir, sessionIds: ["sess-recheck"] }],
+      initialAgents: [curAgent],
+      initialSessions: [curSess]
+    });
+
+    const origCreate = env.ctx.get("agents").create;
+    env.ctx.get("agents").create = async (opts) => {
+      // Simulate user sending a pause instruction while async handoff creation is in flight
+      curSess.events.push({
+        seq: 1,
+        type: "user/message",
+        data: { content: [{ type: "text", text: "先暂停" }], source: { kind: "user" } }
+      });
+      return origCreate(opts);
+    };
+
+    handoffPlugin.apply(env.ctx, { lineageFile });
+    const tool = env.registeredTools[0];
+    const res = await tool.execute(
+      { title: "竞态验证新窗", handoffFile, autoExecute: true },
+      { agent: curAgent }
+    );
+    assert.equal(res.status, "ok");
+    assertMatchesOutputSchema(tool.output.schema, res);
+    assert.equal(res.autoExecute, false);
+    assert.equal(res.autoExecuteDowngraded, true);
+    assert.equal(env.followupCalls[0].msg.source.autoExecute, undefined);
+    assert.equal(env.followupCalls[0].msg.source.authorizedByParentSessionId, undefined);
+    assert.ok(env.followupCalls[0].msg.content[0].text.includes("[只读预热 / READ-ONLY PREWARM]"));
 
     env.ctx.emit("dispose");
   } finally {

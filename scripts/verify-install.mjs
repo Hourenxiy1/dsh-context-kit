@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { Script } from "node:vm";
 
 import { readJsonSafe, stripBom } from "../src/shared/atomic-fs.js";
 
@@ -146,8 +147,77 @@ const EXPECTED_SUBPATH_PLUGINS = [
   "dsh-context-kit/go-guard"
 ];
 
+const ROOT_PATCH_ENTRY_RE = /name:\s*["']?dsh-context-kit["']?(?:\s|$)/m;
+const TOP_LEVEL_ESM_RE = /^\s*(?:import|export)\b/m;
+
 /**
- * Verify cordis.patch.yml declares all 3 subpath plugins and load them via Node ESM from profileDir.
+ * Validate `dsh-context-kit` client entry (`exports["./client"]`, `dsh.client`, classic-script syntax).
+ * @param {string} kitDir
+ * @returns {{ ok: boolean, detail: string }}
+ */
+export function verifyClientEntry(kitDir) {
+  const kitPkg = readJsonSafe(join(kitDir, "package.json"), null);
+  if (!kitPkg.ok || !kitPkg.existed || !kitPkg.data || typeof kitPkg.data !== "object") {
+    return { ok: false, detail: `无法读取 dsh-context-kit/package.json (${kitDir})` };
+  }
+
+  const pkgData = /** @type {Record<string, any>} */ (kitPkg.data);
+  const clientExport = pkgData.exports?.["./client"];
+  const clientTarget =
+    typeof clientExport === "string"
+      ? clientExport
+      : typeof clientExport?.default === "string"
+        ? clientExport.default
+        : "";
+  if (!clientTarget) {
+    return { ok: false, detail: `package.json exports 缺少 "./client" 导出` };
+  }
+  if (pkgData.dsh?.client?.platform !== "web") {
+    return {
+      ok: false,
+      detail: `package.json dsh.client.platform 应为 "web"，当前为 ${JSON.stringify(pkgData.dsh?.client?.platform)}`
+    };
+  }
+
+  const clientPath = resolve(kitDir, clientTarget);
+  if (!existsSync(clientPath)) {
+    return { ok: false, detail: `客户端入口文件不存在: ${clientPath}` };
+  }
+
+  let source;
+  try {
+    const rawBuf = readFileSync(clientPath);
+    if (rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf) {
+      return { ok: false, detail: `客户端入口不得包含 UTF-8 BOM 头: ${clientPath}` };
+    }
+    source = rawBuf.toString("utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      detail: `读取客户端入口失败: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+
+  if (!source.includes("window.__ModuleLoader__.load")) {
+    return { ok: false, detail: `客户端入口缺少 window.__ModuleLoader__.load 注册调用` };
+  }
+  if (TOP_LEVEL_ESM_RE.test(source)) {
+    return { ok: false, detail: `客户端入口不得包含顶层 import/export 语句（DSH 以 classic script 加载）` };
+  }
+  try {
+    new Script(source, { filename: clientPath });
+  } catch (err) {
+    return {
+      ok: false,
+      detail: `客户端入口脚本语法解析失败: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+
+  return { ok: true, detail: `客户端插件入口语法与配置就绪 (${clientTarget})` };
+}
+
+/**
+ * Verify cordis.patch.yml declares root + all 3 subpath plugins, client entry, and ESM load from profileDir.
  * @param {string} profileDir
  * @param {string} patchPath
  * @returns {{ ok: boolean, detail: string }}
@@ -167,6 +237,13 @@ export function checkBundleSubpathLoad(profileDir, patchPath) {
     };
   }
 
+  if (!ROOT_PATCH_ENTRY_RE.test(patchText)) {
+    return {
+      ok: false,
+      detail: `cordis.patch.yml 缺少根包名挂载声明 ("dsh-context-kit"，客户端插件发现必需)`
+    };
+  }
+
   const missingInPatch = EXPECTED_SUBPATH_PLUGINS.filter((spec) => !patchText.includes(spec));
   if (missingInPatch.length > 0) {
     return {
@@ -177,7 +254,7 @@ export function checkBundleSubpathLoad(profileDir, patchPath) {
 
   const nmPkgDir = join(profileDir, "node_modules", "dsh-context-kit");
   if (!existsSync(join(nmPkgDir, "package.json"))) {
-    // Fallback for unlinked file: mock setups: verify package.json exports targets exist
+    // Fallback for unlinked file: mock setups: verify package.json exports targets + client entry exist
     const kitDir = resolve(patchPath, "..");
     const kitPkg = readJsonSafe(join(kitDir, "package.json"), null);
     if (!kitPkg.ok || !kitPkg.existed || !kitPkg.data?.exports) {
@@ -187,7 +264,7 @@ export function checkBundleSubpathLoad(profileDir, patchPath) {
       };
     }
     const missingTargets = [];
-    for (const sub of ["./context-monitor", "./handoff", "./go-guard"]) {
+    for (const sub of [".", "./context-monitor", "./handoff", "./go-guard"]) {
       const target = kitPkg.data.exports[sub];
       if (typeof target !== "string" || !existsSync(resolve(kitDir, target))) {
         missingTargets.push(sub);
@@ -196,14 +273,23 @@ export function checkBundleSubpathLoad(profileDir, patchPath) {
     if (missingTargets.length > 0) {
       return { ok: false, detail: `子路径导出缺失或文件不存在: ${missingTargets.join(", ")}` };
     }
+    const clientRes = verifyClientEntry(kitDir);
+    if (!clientRes.ok) {
+      return clientRes;
+    }
     return {
       ok: true,
-      detail: "已校验 cordis.patch.yml 与 package.json 3 个子插件导出声明"
+      detail: `已校验 cordis.patch.yml、根与 3 个子插件导出声明及客户端入口`
     };
   }
 
+  const clientRes = verifyClientEntry(nmPkgDir);
+  if (!clientRes.ok) {
+    return clientRes;
+  }
+
   const probeScript = [
-    "const specs = " + JSON.stringify(EXPECTED_SUBPATH_PLUGINS) + ";",
+    "const specs = " + JSON.stringify(["dsh-context-kit", ...EXPECTED_SUBPATH_PLUGINS]) + ";",
     "const loaded = [];",
     "for (const s of specs) {",
     "  const m = await import(s);",
@@ -237,7 +323,7 @@ export function checkBundleSubpathLoad(profileDir, patchPath) {
 
   return {
     ok: true,
-    detail: `已通过 ESM 实测解析并加载 3 个子插件（${(probe.stdout || "").trim()}）`
+    detail: `已通过 ESM 实测加载根与 3 个子插件（${(probe.stdout || "").trim()}）；${clientRes.detail}`
   };
 }
 

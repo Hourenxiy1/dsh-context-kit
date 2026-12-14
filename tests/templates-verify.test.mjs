@@ -95,8 +95,15 @@ test("templates exist without BOM and SKILL.md frontmatter is valid", () => {
     assert.equal(hasBom, false, `${rel} must not contain UTF-8 BOM`);
   }
 
-  const agentsLines = readFileSync(join(REPO_ROOT, "templates/AGENTS.global.md"), "utf8").split(/\r?\n/).length;
+  const agentsText = readFileSync(join(REPO_ROOT, "templates/AGENTS.global.md"), "utf8");
+  const agentsLines = agentsText.split(/\r?\n/).length;
   assert.ok(agentsLines >= 55 && agentsLines <= 95, `AGENTS.global.md line count (${agentsLines}) should be within 55-95 lines`);
+  assert.ok(agentsText.includes("开工窗口评估"));
+  assert.ok(agentsText.includes("[上下文监控]"));
+  assert.ok(agentsText.includes("热切新窗开工"));
+  assert.ok(agentsText.includes("热切开工"));
+  assert.ok(agentsText.includes("先热切"));
+  assert.ok(agentsText.includes("严禁擅自留在当前窗口直接修改正式文件"));
 
   const skillText = readFileSync(join(REPO_ROOT, "templates/skills/handoff/SKILL.md"), "utf8");
   const fm = parseYamlFrontmatter(skillText);
@@ -105,6 +112,8 @@ test("templates exist without BOM and SKILL.md frontmatter is valid", () => {
   assert.ok(fm.fields.description && fm.fields.description.length > 10);
   assert.ok(skillText.includes("_交接/"));
   assert.ok(skillText.includes("session_handoff"));
+  assert.ok(skillText.includes("autoExecute"));
+  assert.ok(skillText.includes("autoExecuteDowngraded"));
   assert.equal(skillText.includes("conver" + "sation://"), false);
 });
 
@@ -162,34 +171,42 @@ test("verifyInstall passes on valid mock DSH_HOME and supports file: local link"
     assert.ok(res.checks.length >= 9);
     assert.equal(res.checks.every((c) => c.ok), true);
 
-    // Also test desktop --check-dump ESM subpath verification using real installed package copy/exports
+    // Also test desktop --check-dump ESM subpath + client verification using real installed package copy/exports
     const tmpEsm = mkdtempSync(join(tmpdir(), "dsh-kit-verify-esm-"));
     try {
       createMockDshHome(tmpEsm);
       const nmKit = join(tmpEsm, "profiles", "desktop", "node_modules", "dsh-context-kit");
+      mkdirSync(join(nmKit, "src", "client"), { recursive: true });
       mkdirSync(join(nmKit, "src", "context-monitor"), { recursive: true });
       mkdirSync(join(nmKit, "src", "handoff"), { recursive: true });
       mkdirSync(join(nmKit, "src", "go-guard"), { recursive: true });
-      writeFileSync(
-        join(nmKit, "package.json"),
-        JSON.stringify({
-          name: "dsh-context-kit",
-          version: "1.0.0",
-          type: "module",
-          exports: {
-            "./context-monitor": "./src/context-monitor/index.js",
-            "./handoff": "./src/handoff/index.js",
-            "./go-guard": "./src/go-guard/index.js",
-            "./cordis.patch.yml": "./cordis.patch.yml"
+      const validPkg = {
+        name: "dsh-context-kit",
+        version: "1.1.0",
+        type: "module",
+        exports: {
+          ".": "./src/index.js",
+          "./client": "./src/client/index.js",
+          "./context-monitor": "./src/context-monitor/index.js",
+          "./handoff": "./src/handoff/index.js",
+          "./go-guard": "./src/go-guard/index.js",
+          "./cordis.patch.yml": "./cordis.patch.yml"
+        },
+        dsh: {
+          client: {
+            platform: "web",
+            immediately: true
           }
-        }),
-        "utf8"
-      );
-      writeFileSync(
-        join(nmKit, "cordis.patch.yml"),
-        "- insert:\n    - id: cm\n      name: \"dsh-context-kit/context-monitor\"\n    - id: ho\n      name: \"dsh-context-kit/handoff\"\n    - id: gg\n      name: \"dsh-context-kit/go-guard\"\n",
-        "utf8"
-      );
+        }
+      };
+      const validPatch =
+        "- insert:\n    - id: dsh-context-kit-ui\n      name: \"dsh-context-kit\"\n    - id: cm\n      name: \"dsh-context-kit/context-monitor\"\n    - id: ho\n      name: \"dsh-context-kit/handoff\"\n    - id: gg\n      name: \"dsh-context-kit/go-guard\"\n";
+      const validClient = "window.__ModuleLoader__.load({ id: 'dsh-context-kit', factory() { return { apply() {} }; } });\n";
+
+      writeFileSync(join(nmKit, "package.json"), JSON.stringify(validPkg), "utf8");
+      writeFileSync(join(nmKit, "cordis.patch.yml"), validPatch, "utf8");
+      writeFileSync(join(nmKit, "src", "index.js"), "export const name='dsh-context-kit'; export function apply(){}\n", "utf8");
+      writeFileSync(join(nmKit, "src", "client", "index.js"), validClient, "utf8");
       writeFileSync(join(nmKit, "src", "context-monitor", "index.js"), "export const name='context-monitor'; export function apply(){}\n", "utf8");
       writeFileSync(join(nmKit, "src", "handoff", "index.js"), "export const name='session-handoff'; export function apply(){}\n", "utf8");
       writeFileSync(join(nmKit, "src", "go-guard", "index.js"), "export const name='go-guard'; export function apply(){}\n", "utf8");
@@ -197,6 +214,52 @@ test("verifyInstall passes on valid mock DSH_HOME and supports file: local link"
       const esmRes = verifyInstall({ dshHome: tmpEsm, profile: "desktop", checkDump: true });
       assert.equal(esmRes.ok, true, JSON.stringify(esmRes.checks, null, 2));
       assert.equal(esmRes.checks.find((c) => c.id === "dsh-dump-config")?.ok, true);
+
+      // Negative 1: cordis.patch.yml missing root "dsh-context-kit" entry must fail
+      writeFileSync(
+        join(nmKit, "cordis.patch.yml"),
+        "- insert:\n    - id: cm\n      name: \"dsh-context-kit/context-monitor\"\n    - id: ho\n      name: \"dsh-context-kit/handoff\"\n    - id: gg\n      name: \"dsh-context-kit/go-guard\"\n",
+        "utf8"
+      );
+      const missingRootPatch = verifyInstall({ dshHome: tmpEsm, profile: "desktop", checkDump: true });
+      assert.equal(missingRootPatch.ok, false);
+      assert.equal(missingRootPatch.checks.find((c) => c.id === "dsh-dump-config")?.ok, false);
+      writeFileSync(join(nmKit, "cordis.patch.yml"), validPatch, "utf8");
+
+      // Negative 2: package.json missing ./client export or dsh.client.platform !== "web" must fail
+      const pkgNoClient = structuredClone(validPkg);
+      delete pkgNoClient.exports["./client"];
+      writeFileSync(join(nmKit, "package.json"), JSON.stringify(pkgNoClient), "utf8");
+      const missingClientExport = verifyInstall({ dshHome: tmpEsm, profile: "desktop", checkDump: true });
+      assert.equal(missingClientExport.ok, false);
+      assert.equal(missingClientExport.checks.find((c) => c.id === "dsh-dump-config")?.ok, false);
+
+      const pkgBadPlatform = structuredClone(validPkg);
+      pkgBadPlatform.dsh.client.platform = "node";
+      writeFileSync(join(nmKit, "package.json"), JSON.stringify(pkgBadPlatform), "utf8");
+      const badPlatform = verifyInstall({ dshHome: tmpEsm, profile: "desktop", checkDump: true });
+      assert.equal(badPlatform.ok, false);
+      assert.equal(badPlatform.checks.find((c) => c.id === "dsh-dump-config")?.ok, false);
+      writeFileSync(join(nmKit, "package.json"), JSON.stringify(validPkg), "utf8");
+
+      // Negative 3: client entry containing top-level ESM export must fail
+      writeFileSync(
+        join(nmKit, "src", "client", "index.js"),
+        "export const x = 1;\nwindow.__ModuleLoader__.load({ id: 'dsh-context-kit', factory() { return {}; } });\n",
+        "utf8"
+      );
+      const badClientEsm = verifyInstall({ dshHome: tmpEsm, profile: "desktop", checkDump: true });
+      assert.equal(badClientEsm.ok, false);
+      assert.equal(badClientEsm.checks.find((c) => c.id === "dsh-dump-config")?.ok, false);
+
+      // Negative 4: client entry containing UTF-8 BOM must fail
+      writeFileSync(
+        join(nmKit, "src", "client", "index.js"),
+        Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(validClient, "utf8")])
+      );
+      const bomClient = verifyInstall({ dshHome: tmpEsm, profile: "desktop", checkDump: true });
+      assert.equal(bomClient.ok, false);
+      assert.equal(bomClient.checks.find((c) => c.id === "dsh-dump-config")?.ok, false);
     } finally {
       rmSync(tmpEsm, { recursive: true, force: true });
     }
@@ -386,4 +449,7 @@ test("parseVerifyArgs and listTgzEntries parse flags and tar entries accurately"
   const entries = listTgzEntries(tgz);
   assert.deepEqual(entries, ["package/cordis.patch.yml"]);
   assert.equal(REQUIRED_TAR_ENTRIES.includes("package/cordis.patch.yml"), true);
+  assert.equal(REQUIRED_TAR_ENTRIES.includes("package/src/index.js"), true);
+  assert.equal(REQUIRED_TAR_ENTRIES.includes("package/src/client/index.js"), true);
+  assert.equal(REQUIRED_TAR_ENTRIES.includes("package/src/shared/go-intent.js"), true);
 });

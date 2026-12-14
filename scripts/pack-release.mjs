@@ -9,9 +9,12 @@ import { readJsonSafe } from "../src/shared/atomic-fs.js";
 
 export const REQUIRED_TAR_ENTRIES = [
   "package/cordis.patch.yml",
+  "package/src/index.js",
+  "package/src/client/index.js",
   "package/src/context-monitor/index.js",
   "package/src/handoff/index.js",
   "package/src/go-guard/index.js",
+  "package/src/shared/go-intent.js",
   "package/templates/AGENTS.global.md",
   "package/templates/skills/handoff/SKILL.md",
   "package/scripts/verify-install.mjs"

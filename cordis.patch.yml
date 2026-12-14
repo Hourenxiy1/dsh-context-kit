@@ -1,4 +1,6 @@
 - insert:
+    - id: dsh-context-kit-ui
+      name: "dsh-context-kit"
     - id: context-monitor
       name: "dsh-context-kit/context-monitor"
     - id: session-handoff
