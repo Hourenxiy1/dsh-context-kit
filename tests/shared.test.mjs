@@ -7,6 +7,10 @@ import { join } from "node:path";
 import { readJsonSafe, stripBom, withFileLock, writeJsonAtomic } from "../src/shared/atomic-fs.js";
 import { isWithinSafeDir, resolveTargetPath } from "../src/shared/path-safety.js";
 import {
+  isContinueExecutionIntent,
+  isStandaloneExecutionConfirm
+} from "../src/shared/go-intent.js";
+import {
   extractMessageText,
   getOptionalService,
   isGenuineHumanMessage,
@@ -202,4 +206,74 @@ test("getOptionalService safely handles ctx.get, direct fallback, and strict Cor
   const childSess = { id: "child-strict", header: { origin: "subagent", parentSession: "root-strict" } };
   assert.equal(isSubagentSession(strictProxy, childSess), true);
   assert.equal(resolveRootSessionId(strictProxy, childSess), "root-strict");
+});
+
+test("isContinueExecutionIntent and isStandaloneExecutionConfirm handle positives and strict negatives", () => {
+  // isContinueExecutionIntent positives
+  for (const s of ["继续", "继续干", "继续执行", "继续跑", "接着", "接着干", "直接干", "好，继续执行吧"]) {
+    assert.equal(isContinueExecutionIntent(s), true, `expected true for: ${s}`);
+  }
+  // isContinueExecutionIntent negatives
+  for (const s of [
+    "",
+    "继续吗？",
+    "要不要继续干",
+    "别继续了",
+    "先停一下，别继续",
+    "只读待命",
+    "热切继续",
+    "换窗继续执行",
+    "等我确认再继续",
+    "先查一下",
+    "不继续",
+    "不再继续",
+    "明天再继续",
+    "稍后继续",
+    "晚点再继续",
+    "下次再继续",
+    null
+  ]) {
+    assert.equal(isContinueExecutionIntent(s), false, `expected false for: ${String(s)}`);
+  }
+
+  // isStandaloneExecutionConfirm positives
+  for (const s of [
+    "开工",
+    "开工！",
+    " 开始执行。 ",
+    "动手吧",
+    "按方案执行",
+    "按此执行",
+    "直接执行",
+    "确认执行",
+    "直接干",
+    "继续",
+    "继续干",
+    "继续执行",
+    "继续跑",
+    "接着干吧！"
+  ]) {
+    assert.equal(isStandaloneExecutionConfirm(s), true, `expected true for: ${s}`);
+  }
+  // isStandaloneExecutionConfirm negatives
+  for (const s of [
+    "",
+    "热切开工",
+    "热切新窗开工",
+    "换窗直接执行",
+    "开工？",
+    "先别开工",
+    "不要动手",
+    "等我确认后开工",
+    "开工，顺便把 A 改成 B",
+    "先只读待命",
+    "暂停",
+    "继续看日志",
+    "不再继续",
+    "明天再继续",
+    "稍后继续",
+    undefined
+  ]) {
+    assert.equal(isStandaloneExecutionConfirm(s), false, `expected false for: ${String(s)}`);
+  }
 });

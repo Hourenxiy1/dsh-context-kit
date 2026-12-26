@@ -84,7 +84,8 @@ test("templates exist without BOM and SKILL.md frontmatter is valid", () => {
     "templates/AGENTS.global.md",
     "templates/skills/handoff/SKILL.md",
     "templates/workspace-hub/README.md",
-    "templates/workspace-hub/HANDOFF_TEMPLATE.md"
+    "templates/workspace-hub/HANDOFF_TEMPLATE.md",
+    "docs/ANTI_OVERFLOW_DESIGN.md"
   ];
 
   for (const rel of requiredTemplates) {
@@ -97,13 +98,17 @@ test("templates exist without BOM and SKILL.md frontmatter is valid", () => {
 
   const agentsText = readFileSync(join(REPO_ROOT, "templates/AGENTS.global.md"), "utf8");
   const agentsLines = agentsText.split(/\r?\n/).length;
-  assert.ok(agentsLines >= 55 && agentsLines <= 95, `AGENTS.global.md line count (${agentsLines}) should be within 55-95 lines`);
+  assert.ok(agentsLines >= 75 && agentsLines <= 135, `AGENTS.global.md line count (${agentsLines}) should be within 75-135 lines`);
   assert.ok(agentsText.includes("开工窗口评估"));
   assert.ok(agentsText.includes("[上下文监控]"));
   assert.ok(agentsText.includes("热切新窗开工"));
   assert.ok(agentsText.includes("热切开工"));
   assert.ok(agentsText.includes("先热切"));
   assert.ok(agentsText.includes("严禁擅自留在当前窗口直接修改正式文件"));
+  assert.ok(agentsText.includes("阶段分窗与热切里程碑"));
+  assert.ok(agentsText.includes("执行期防爆刹车"));
+  assert.ok(agentsText.includes("多路分身（子代理）防爆与残血换兵"));
+  assert.ok(agentsText.includes("热缓存"));
 
   const skillText = readFileSync(join(REPO_ROOT, "templates/skills/handoff/SKILL.md"), "utf8");
   const fm = parseYamlFrontmatter(skillText);
@@ -122,6 +127,7 @@ test("scanPrivacy passes on owned templates/scripts/docs and catches BOM, leaks,
     rootDir: REPO_ROOT,
     paths: [
       "templates",
+      "docs",
       "scripts",
       "README.md",
       "DSH上下文管理一键安装指南.md",

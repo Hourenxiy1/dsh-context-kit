@@ -38,10 +38,10 @@ const HARMLESS_IDIOM_RE =
   /没问题|没毛病|没错|不错|不用客气|不客气|不用谢|不管怎样|不管了|废话不多说|未完成项|未完成|未处理|未解决|未通过|未修改|未保存/g;
 const QUESTION_WORD_RE = /(?:能不能|可不可以|要不要|是否|是不是|行不行|好不好)/;
 const DEFERRAL_PREFIX_RE =
-  /(?:等我|等确认|待确认|确认后|确定后|之后再|以后再|稍后再|然后再|再说|再决定|之前|以前|如果|假如|倘若|要是|一旦|除非|等到|直到|先看|先查|先分析|先评估|先出方案|先定方案|后再|先别|暂不|暂时不|暂时别|还没|还未|尚未|别急|不急)/;
+  /(?:等我|等确认|待确认|确认后|确定后|之后再|以后再|稍后再?|然后再|再说|再决定|之前|以前|如果|假如|倘若|要是|一旦|除非|等到|直到|明天\s*再?|后天\s*再?|下周\s*再?|下次\s*再?|下轮\s*再?|晚点\s*再?|过会儿?\s*再?|一会儿?\s*再?|先看|先查|先分析|先评估|先出方案|先定方案|后再|先别|暂不|暂时不|暂时别|还没|还未|尚未|别急|不急)/;
 const STRONG_NEGATION_PREFIX_RE =
   /(?:不要|别|切勿|请勿|勿|莫|不能|不可|不可以|不得|不同意|不准|不许|不让|不叫|没让|没叫|未曾|尚未|还没|拒绝|禁止|取消|停止|暂停|无需|不必|不用)/;
-const BARE_NEGATION_PREFIX_RE = /(?:未|不|没|非)\s*(?:去|直接|现在|马上|立刻|就|擅自|盲目|急着)?$/;
+const BARE_NEGATION_PREFIX_RE = /(?:未|不|没|非)\s*(?:去|再|直接|现在|马上|立刻|就|擅自|盲目|急着)?$/;
 const NEGATION_SUFFIX_RE = /^(?:是不行|不可能|不允许|太早|还早|暂缓|先等等|先放一放|再说|吧\?|吗|呢|么)/;
 
 const STANDBY_OR_READONLY_RE =
@@ -281,6 +281,89 @@ export function isHandoffAutoExecuteRequest(text) {
   if (classifyHumanIntent(text) !== GO_GUARD_STATES.EXECUTING) return false;
   const { hasPositiveHandoff, explicitStay } = analyzeHandoffTriggerFlags(text);
   return hasPositiveHandoff && !explicitStay;
+}
+
+const STANDALONE_CONFIRM_RE =
+  /^(?:开工|开始执行|动手|按方案执行|按此执行|直接执行|确认执行|直接干|直接改|继续|继续干|继续执行|继续跑|接着|接着干|接着做)(?:吧|啊|呀|了)?$/;
+
+/**
+ * Determine whether a human message expresses intent to continue current execution
+ * (e.g. "继续", "继续干", "继续执行", "继续跑", "接着干"), failing closed on questions,
+ * negations, deferrals, standby/readonly cues, or handoff triggers.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isContinueExecutionIntent(text) {
+  if (typeof text !== "string" || text.trim().length === 0) return false;
+  if (STOP_PHRASES.some((phrase) => text.includes(phrase))) return false;
+  if (hasPositiveHandoffTrigger(text)) return false;
+
+  const parts = text.split(/([。！？!?\n\r；;，,]+)/);
+  let matchedContinuation = false;
+
+  for (let i = 0; i < parts.length; i += 2) {
+    const clause = (parts[i] ?? "").trim();
+    const delim = parts[i + 1] ?? "";
+    if (!clause) continue;
+
+    if (delim.includes("?") || delim.includes("？") || /[吗么呢]$/.test(clause)) {
+      return false;
+    }
+
+    const cleaned = clause.replace(HARMLESS_IDIOM_RE, "");
+    if (
+      QUESTION_WORD_RE.test(cleaned) ||
+      STANDBY_OR_READONLY_RE.test(cleaned) ||
+      STRONG_NEGATION_PREFIX_RE.test(cleaned) ||
+      DEFERRAL_PREFIX_RE.test(cleaned)
+    ) {
+      return false;
+    }
+
+    const re = new RegExp(CONTINUATION_RE.source, "g");
+    let match;
+    while ((match = re.exec(cleaned)) !== null) {
+      const prefix = cleaned.slice(0, match.index);
+      const suffix = cleaned.slice(match.index + match[0].length);
+      if (BARE_NEGATION_PREFIX_RE.test(prefix) || NEGATION_SUFFIX_RE.test(suffix)) {
+        return false;
+      }
+      matchedContinuation = true;
+    }
+  }
+
+  return matchedContinuation;
+}
+
+/**
+ * Determine whether a human message is solely a standalone execution confirmation
+ * (e.g. "开工", "开始执行", "动手吧", "继续干"), strictly excluding handoff triggers
+ * like "热切开工", questions, negations, deferrals, standby cues, and extra instructions.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isStandaloneExecutionConfirm(text) {
+  if (typeof text !== "string" || text.trim().length === 0) return false;
+  if (/[?？]/.test(text)) return false;
+  if (STOP_PHRASES.some((phrase) => text.includes(phrase))) return false;
+  if (hasPositiveHandoffTrigger(text)) return false;
+
+  const cleaned = text.replace(HARMLESS_IDIOM_RE, "");
+  if (
+    QUESTION_WORD_RE.test(cleaned) ||
+    STANDBY_OR_READONLY_RE.test(cleaned) ||
+    STRONG_NEGATION_PREFIX_RE.test(cleaned) ||
+    DEFERRAL_PREFIX_RE.test(cleaned)
+  ) {
+    return false;
+  }
+
+  const stripped = text
+    .trim()
+    .replace(/^[。！!，,、~～·.\s]+|[。！!，,、~～·.\s]+$/g, "");
+  if (!stripped) return false;
+
+  return STANDALONE_CONFIRM_RE.test(stripped);
 }
 
 /**
