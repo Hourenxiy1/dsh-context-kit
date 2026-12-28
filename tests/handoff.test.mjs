@@ -15,6 +15,9 @@ const DISALLOWED_PROTOCOL = "conversation" + "://";
  */
 function createMockDshEnv({
   workspaces = [],
+  environments = undefined,
+  resolveBySession = undefined,
+  resolveByPathThrows = false,
   initialAgents = [],
   initialSessions = [],
   withUiWorkspace = true,
@@ -55,16 +58,18 @@ function createMockDshEnv({
 
   const wsObjects = workspaces.map((ws) => {
     const sessionIds = new Set(ws.sessionIds ?? []);
-    return {
+    const obj = {
       id: ws.id,
-      path: ws.path,
-      cwd: ws.path,
+      ...(ws.path !== undefined ? { path: ws.path } : {}),
+      ...(ws.cwd !== undefined ? { cwd: ws.cwd } : ws.path !== undefined ? { cwd: ws.path } : {}),
+      ...(ws.defaultEnvironmentId !== undefined ? { defaultEnvironmentId: ws.defaultEnvironmentId } : {}),
       sessionIds,
       async attachSession(sid) {
         sessionIds.add(sid);
         attachedCalls.push({ workspaceId: ws.id, sessionId: sid });
       }
     };
+    return obj;
   });
 
   const toolsSvc = {
@@ -117,13 +122,29 @@ function createMockDshEnv({
 
   const wsRegSvc = {
     archivedSessionIds: archivedIds,
+    ...(environments !== undefined ? { environments } : {}),
     get(id) {
       return wsObjects.find((w) => w.id === id) ?? null;
     },
+    ...(resolveBySession
+      ? {
+          async resolveBySession(sid) {
+            if (typeof resolveBySession === "function") {
+              return resolveBySession(sid, wsObjects);
+            }
+            return wsObjects.find((w) => w.sessionIds.has(sid)) ?? null;
+          }
+        }
+      : {}),
     async resolveByPath(targetPath) {
+      if (resolveByPathThrows) {
+        throw new Error(`ENOENT: realpathNormalize failed for ${String(targetPath)}`);
+      }
       const norm = String(targetPath ?? "").replace(/[\\/]+$/, "").toLowerCase();
       return (
-        wsObjects.find((w) => w.path.replace(/[\\/]+$/, "").toLowerCase() === norm) ?? null
+        wsObjects.find(
+          (w) => typeof w.path === "string" && w.path.replace(/[\\/]+$/, "").toLowerCase() === norm
+        ) ?? null
       );
     },
     async pinSession(sid) {
@@ -2427,6 +2448,226 @@ test("session_handoff re-verifies parent autoExecute auth before followup and do
     assert.ok(env.followupCalls[0].msg.content[0].text.includes("[只读预热 / READ-ONLY PREWARM]"));
 
     env.ctx.emit("dispose");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveWorkspaceMainDirectory handles DSH v0.4.0 environments, resources fallback, legacy path/cwd, and throwing getters", () => {
+  const { resolveWorkspaceMainDirectory } = handoffPlugin;
+  assert.equal(resolveWorkspaceMainDirectory(null, null), undefined);
+
+  // 1. environments.mainDirectory(id) takes priority over legacy path/cwd
+  const wsWithEnv = { defaultEnvironmentId: "env-1", path: "/legacy/path", cwd: "/legacy/cwd" };
+  const regMain = {
+    environments: {
+      mainDirectory: (id) => (id === "env-1" ? "  /v4/main  " : undefined),
+      get: () => ({ resources: [{ kind: "dir", path: "/v4/resource" }] })
+    }
+  };
+  assert.equal(resolveWorkspaceMainDirectory(regMain, wsWithEnv), "/v4/main");
+
+  // 2. mainDirectory throwing or empty falls back to first kind === "dir" resource
+  const regFallbackRes = {
+    environments: {
+      mainDirectory: () => {
+        throw new Error("mainDirectory unavailable");
+      },
+      get: (id) =>
+        id === "env-1"
+          ? {
+              resources: [
+                { kind: "file", path: "/skip/file.md" },
+                { kind: "dir", path: "   " },
+                { kind: "dir", path: " /v4/first-dir " }
+              ]
+            }
+          : null
+    }
+  };
+  assert.equal(resolveWorkspaceMainDirectory(regFallbackRes, wsWithEnv), "/v4/first-dir");
+
+  // 3. Legacy path / cwd fallback when environments missing or return nothing
+  assert.equal(resolveWorkspaceMainDirectory({}, { path: " /legacy/p ", cwd: "/legacy/c" }), "/legacy/p");
+  assert.equal(resolveWorkspaceMainDirectory({}, { path: "  ", cwd: " /legacy/c " }), "/legacy/c");
+
+  // 4. Throwing getters on workspace do not escape
+  const hostileWs = {
+    get defaultEnvironmentId() {
+      throw new Error("boom-env");
+    },
+    get path() {
+      throw new Error("boom-path");
+    },
+    get cwd() {
+      throw new Error("boom-cwd");
+    }
+  };
+  assert.equal(resolveWorkspaceMainDirectory(regMain, hostileWs), undefined);
+});
+
+test("session_handoff supports DSH v0.4.0 v3 workspace without path, same-dir multi-workspace isolation, and resolveByPath rejection fallback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-handoff-v040-"));
+  try {
+    const sharedDir = join(dir, "shared-root");
+    mkdirSync(sharedDir, { recursive: true });
+    const handoffFile = join(sharedDir, "handoff.md");
+    writeFileSync(handoffFile, "# DSH v0.4.0 workspace v3\n", "utf8");
+    const lineageFile = join(dir, "lineage.json");
+
+    // 1. v3 workspaces sharing same main directory, with no path/cwd property on workspace objects
+    const sessA = { id: "sess-a", title: "工作区A会话", header: { cwd: sharedDir, origin: "user" } };
+    const sessB = { id: "sess-b", title: "工作区B会话", header: { cwd: sharedDir, origin: "user" } };
+    const agentA = { id: "sess-a", status: "running", session: sessA };
+    const agentB = { id: "sess-b", status: "running", session: sessB };
+
+    const env = createMockDshEnv({
+      workspaces: [
+        { id: "ws-A", defaultEnvironmentId: "env-A", sessionIds: ["sess-a"] },
+        { id: "ws-B", defaultEnvironmentId: "env-B", sessionIds: ["sess-b"] }
+      ],
+      environments: {
+        mainDirectory: (envId) => (envId === "env-A" || envId === "env-B" ? sharedDir : undefined)
+      },
+      resolveBySession: true,
+      initialAgents: [agentA, agentB],
+      initialSessions: [sessA, sessB]
+    });
+
+    handoffPlugin.apply(env.ctx, { lineageFile });
+    const tool = env.registeredTools[0];
+
+    // Same-workspace default handoff from sess-b stays inside ws-B with autoSwitch: true
+    const sameRes = await tool.execute({ title: "B区热切新窗", handoffFile }, { agent: agentB });
+    assert.equal(sameRes.status, "ok");
+    assertMatchesOutputSchema(tool.output.schema, sameRes);
+    assert.equal(sameRes.targetWorkspaceId, "ws-B");
+    assert.equal(sameRes.targetWorkspacePath, sharedDir);
+    assert.equal(sameRes.autoSwitch, true);
+    assert.equal(env.attachedCalls[0].workspaceId, "ws-B");
+    assert.equal(env.createdCalls[0].meta.cwd, sharedDir);
+
+    // Explicitly targeting ws-A from sess-b (same sharedDir!) is treated as cross-workspace & triggers conflict detection
+    const conflictRes = await tool.execute(
+      { title: "跨向A区撞车检测", handoffFile, targetWorkspaceId: "ws-A" },
+      { agent: agentB }
+    );
+    assert.equal(conflictRes.status, "conflict");
+    assertMatchesOutputSchema(tool.output.schema, conflictRes);
+    assert.equal(conflictRes.targetWorkspaceId, "ws-A");
+    assert.equal(conflictRes.conflicts.length, 1);
+    assert.equal(conflictRes.conflicts[0].sessionId, "sess-a");
+
+    // Explicit targetWorkspacePath matching current workspace main dir stays inside ws-B (autoSwitch: true)
+    const samePathRes = await tool.execute(
+      { title: "同目录显式路径热切", handoffFile, targetWorkspacePath: sharedDir },
+      { agent: agentB }
+    );
+    assert.equal(samePathRes.status, "ok");
+    assertMatchesOutputSchema(tool.output.schema, samePathRes);
+    assert.equal(samePathRes.targetWorkspaceId, "ws-B");
+    assert.equal(samePathRes.autoSwitch, true);
+    assert.equal(env.attachedCalls[1].workspaceId, "ws-B");
+
+    // forceNew cross-workspace to ws-A defaults autoSwitch: false
+    const crossRes = await tool.execute(
+      { title: "强派A区", handoffFile, targetWorkspaceId: "ws-A", forceNew: true },
+      { agent: agentB }
+    );
+    assert.equal(crossRes.status, "ok");
+    assertMatchesOutputSchema(tool.output.schema, crossRes);
+    assert.equal(crossRes.targetWorkspaceId, "ws-A");
+    assert.equal(crossRes.autoSwitch, false);
+    assert.equal(env.attachedCalls[2].workspaceId, "ws-A");
+
+    env.ctx.emit("dispose");
+
+    // 2. Explicit targetWorkspaceId with unresolvable main directory returns error instead of falling back to currentCwd
+    const envNoDir = createMockDshEnv({
+      workspaces: [
+        { id: "ws-cur", defaultEnvironmentId: "env-cur", sessionIds: ["sess-cur"] },
+        { id: "ws-empty", defaultEnvironmentId: "env-empty", sessionIds: [] }
+      ],
+      environments: {
+        mainDirectory: (envId) => (envId === "env-cur" ? sharedDir : undefined),
+        get: () => ({ resources: [] })
+      },
+      resolveBySession: true,
+      initialAgents: [{ id: "sess-cur", status: "running", session: { id: "sess-cur", header: { cwd: sharedDir, origin: "user" } } }],
+      initialSessions: [{ id: "sess-cur", header: { cwd: sharedDir, origin: "user" } }]
+    });
+    handoffPlugin.apply(envNoDir.ctx, { lineageFile: join(dir, "lineage-nodir.json") });
+    const noDirTool = envNoDir.registeredTools[0];
+    const noDirRes = await noDirTool.execute(
+      { title: "无主目录拦截", handoffFile, targetWorkspaceId: "ws-empty" },
+      { agent: envNoDir.agentsMap.get("sess-cur") }
+    );
+    assert.equal(noDirRes.status, "error");
+    assertMatchesOutputSchema(noDirTool.output.schema, noDirRes);
+    assert.equal(envNoDir.createdCalls.length, 0);
+    envNoDir.ctx.emit("dispose");
+
+    // 3. Explicit targetWorkspaceId when workspaceRegistry service is unavailable returns error instead of falling back
+    const envNoReg = createMockDshEnv({
+      workspaces: [],
+      initialAgents: [{ id: "sess-noreg", status: "running", session: { id: "sess-noreg", header: { cwd: sharedDir, origin: "user" } } }],
+      initialSessions: [{ id: "sess-noreg", header: { cwd: sharedDir, origin: "user" } }]
+    });
+    const origGet = envNoReg.ctx.get.bind(envNoReg.ctx);
+    envNoReg.ctx.get = (name) => (name === "workspaceRegistry" ? undefined : origGet(name));
+    handoffPlugin.apply(envNoReg.ctx, { lineageFile: join(dir, "lineage-noreg.json") });
+    const noRegTool = envNoReg.registeredTools[0];
+    const noRegRes = await noRegTool.execute(
+      { title: "无注册表拦截", handoffFile, targetWorkspaceId: "ws-missing" },
+      { agent: envNoReg.agentsMap.get("sess-noreg") }
+    );
+    assert.equal(noRegRes.status, "error");
+    assertMatchesOutputSchema(noRegTool.output.schema, noRegRes);
+    assert.equal(envNoReg.createdCalls.length, 0);
+    envNoReg.ctx.emit("dispose");
+
+    // 4. Throwing method getters on environments / resolveBySession / resolveByPath do not escape
+    const hostileWsReg = {
+      environments: {
+        get mainDirectory() {
+          throw new Error("getter-mainDir");
+        },
+        get get() {
+          throw new Error("getter-envGet");
+        }
+      },
+      get resolveBySession() {
+        throw new Error("getter-bySession");
+      },
+      get resolveByPath() {
+        throw new Error("getter-byPath");
+      }
+    };
+    assert.equal(
+      handoffPlugin.resolveWorkspaceMainDirectory(hostileWsReg, { defaultEnvironmentId: "env-x" }),
+      undefined
+    );
+
+    // 5. resolveByPath rejecting (DSH v0.4.0 realpathNormalize on missing directory) never throws unhandled error
+    const missingDir = join(dir, "does-not-exist-yet");
+    const envReject = createMockDshEnv({
+      workspaces: [],
+      resolveByPathThrows: true,
+      initialAgents: [{ id: "sess-r", status: "running", session: { id: "sess-r", header: { cwd: sharedDir } } }],
+      initialSessions: [{ id: "sess-r", header: { cwd: sharedDir } }]
+    });
+    handoffPlugin.apply(envReject.ctx, { lineageFile: join(dir, "lineage-reject.json") });
+    const rejectTool = envReject.registeredTools[0];
+    const rejectRes = await rejectTool.execute(
+      { title: "无效目录兜底", handoffFile, targetWorkspacePath: missingDir },
+      { agent: envReject.agentsMap.get("sess-r") }
+    );
+    assert.equal(rejectRes.status, "ok");
+    assertMatchesOutputSchema(rejectTool.output.schema, rejectRes);
+    assert.equal(rejectRes.targetWorkspacePath, missingDir);
+    assert.equal(envReject.createdCalls[0].meta.cwd, missingDir);
+
+    envReject.ctx.emit("dispose");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

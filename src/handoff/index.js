@@ -38,6 +38,110 @@ export const name = "session-handoff";
 export const inject = ["tools", "agents"];
 
 /**
+ * Resolve a workspace's main directory across DSH v0.4.0+ multi-directory environments
+ * and legacy v0.2/v0.3 `workspace.path` / `workspace.cwd` fields.
+ * @param {any} wsReg
+ * @param {any} workspace
+ * @returns {string | undefined}
+ */
+export function resolveWorkspaceMainDirectory(wsReg, workspace) {
+  if (!workspace || typeof workspace !== "object") return undefined;
+
+  let envId = "";
+  try {
+    if (typeof workspace.defaultEnvironmentId === "string") {
+      envId = workspace.defaultEnvironmentId.trim();
+    }
+  } catch {
+    envId = "";
+  }
+
+  if (envId) {
+    let envs = null;
+    try {
+      envs = wsReg?.environments ?? null;
+    } catch {
+      envs = null;
+    }
+    if (envs) {
+      try {
+        if (typeof envs.mainDirectory === "function") {
+          const mainDir = envs.mainDirectory(envId);
+          if (typeof mainDir === "string" && mainDir.trim().length > 0) {
+            return mainDir.trim();
+          }
+        }
+      } catch {
+        // Fall through to environments.get(envId).resources lookup.
+      }
+      try {
+        if (typeof envs.get === "function") {
+          const env = envs.get(envId);
+          const resources = Array.isArray(env?.resources) ? env.resources : [];
+          for (const res of resources) {
+            if (res && res.kind === "dir" && typeof res.path === "string" && res.path.trim().length > 0) {
+              return res.path.trim();
+            }
+          }
+        }
+      } catch {
+        // Fall through to legacy path/cwd fields.
+      }
+    }
+  }
+
+  try {
+    if (typeof workspace.path === "string" && workspace.path.trim().length > 0) {
+      return workspace.path.trim();
+    }
+  } catch {
+    // Fall through to workspace.cwd.
+  }
+  try {
+    if (typeof workspace.cwd === "string" && workspace.cwd.trim().length > 0) {
+      return workspace.cwd.trim();
+    }
+  } catch {
+    // Ignore inaccessible cwd getter.
+  }
+  return undefined;
+}
+
+/**
+ * Safely resolve workspace by session ID (DSH v0.4.0+ authoritative multi-workspace lookup).
+ * @param {any} wsReg
+ * @param {string | null | undefined} sessionId
+ * @returns {Promise<any | null>}
+ */
+async function safeResolveWorkspaceBySession(wsReg, sessionId) {
+  if (!wsReg) return null;
+  if (typeof sessionId !== "string" || sessionId.trim().length === 0) return null;
+  try {
+    if (typeof wsReg.resolveBySession !== "function") return null;
+    return (await wsReg.resolveBySession(sessionId.trim())) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely resolve workspace by path (guards against DSH v0.4.0 realpathNormalize rejections).
+ * @param {any} wsReg
+ * @param {string | null | undefined} targetPath
+ * @returns {Promise<any | null>}
+ */
+async function safeResolveWorkspaceByPath(wsReg, targetPath) {
+  if (!wsReg) return null;
+  if (typeof targetPath !== "string" || targetPath.trim().length === 0) return null;
+  try {
+    if (typeof wsReg.resolveByPath !== "function") return null;
+    return (await wsReg.resolveByPath(targetPath.trim())) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Validate and normalize a persisted/wire handoff parent projection value.
  * Accepts `null` or `{ parentSessionId, parentTitle?, handoffFile?, mode? }`.
  * @param {unknown} value
@@ -1356,42 +1460,73 @@ export function apply(ctx, config = {}) {
       }
       const resolvedHandoffFile = fileCheck.resolvedPath;
 
-      // Resolve target workspace
+      // Resolve current & target workspaces (prefer DSH v0.4.0 resolveBySession + environments.mainDirectory)
       const wsReg = getOptionalService(ctx, "workspaceRegistry") ?? null;
-      let targetWorkspace = null;
+      const requestedWorkspaceId =
+        typeof args?.targetWorkspaceId === "string" ? args.targetWorkspaceId.trim() : "";
+      const requestedWorkspacePath =
+        typeof args?.targetWorkspacePath === "string" ? args.targetWorkspacePath.trim() : "";
 
-      if (typeof args?.targetWorkspaceId === "string" && args.targetWorkspaceId.trim().length > 0) {
-        const wsId = args.targetWorkspaceId.trim();
-        targetWorkspace = wsReg?.get?.(wsId) ?? null;
-        if (!targetWorkspace && wsReg) {
+      let currentWorkspace = null;
+      if (wsReg) {
+        if (currentSessionId) {
+          currentWorkspace = await safeResolveWorkspaceBySession(wsReg, currentSessionId);
+        }
+        if (!currentWorkspace && currentCwd) {
+          currentWorkspace = await safeResolveWorkspaceByPath(wsReg, currentCwd);
+        }
+      }
+
+      let targetWorkspace = null;
+      if (requestedWorkspaceId.length > 0) {
+        try {
+          targetWorkspace =
+            wsReg && typeof wsReg.get === "function" ? (wsReg.get(requestedWorkspaceId) ?? null) : null;
+        } catch {
+          targetWorkspace = null;
+        }
+        if (!targetWorkspace) {
           return {
             status: "error",
             mode,
-            message: `未找到目标工作区 ID: ${wsId}`
+            message: wsReg
+              ? `未找到目标工作区 ID: ${requestedWorkspaceId}`
+              : `工作区服务不可用，无法解析目标工作区 ID: ${requestedWorkspaceId}`
           };
         }
-      } else if (typeof args?.targetWorkspacePath === "string" && args.targetWorkspacePath.trim().length > 0) {
-        if (wsReg && typeof wsReg.resolveByPath === "function") {
-          targetWorkspace = await wsReg.resolveByPath(args.targetWorkspacePath.trim());
+      } else if (requestedWorkspacePath.length > 0) {
+        const currentWsMainDir = resolveWorkspaceMainDirectory(wsReg, currentWorkspace);
+        if (
+          currentWorkspace &&
+          currentWsMainDir &&
+          normalizeForCompare(requestedWorkspacePath) === normalizeForCompare(currentWsMainDir)
+        ) {
+          targetWorkspace = currentWorkspace;
+        } else {
+          targetWorkspace = await safeResolveWorkspaceByPath(wsReg, requestedWorkspacePath);
         }
-      } else if (currentCwd && wsReg && typeof wsReg.resolveByPath === "function") {
-        targetWorkspace = await wsReg.resolveByPath(currentCwd);
+      } else {
+        targetWorkspace = currentWorkspace;
+      }
+
+      const resolvedTargetMainDir = resolveWorkspaceMainDirectory(wsReg, targetWorkspace);
+      if (
+        requestedWorkspaceId.length > 0 &&
+        !resolvedTargetMainDir &&
+        requestedWorkspacePath.length === 0
+      ) {
+        return {
+          status: "error",
+          mode,
+          message: `无法解析目标工作区（${requestedWorkspaceId}）的主目录，请检查工作区环境配置或显式传入 targetWorkspacePath。`
+        };
       }
 
       const targetCwd =
-        targetWorkspace?.path ??
-        targetWorkspace?.cwd ??
-        (typeof args?.targetWorkspacePath === "string" && args.targetWorkspacePath.trim().length > 0
-          ? args.targetWorkspacePath.trim()
-          : currentCwd);
+        resolvedTargetMainDir ??
+        (requestedWorkspacePath.length > 0 ? requestedWorkspacePath : currentCwd);
 
       const targetWorkspaceId = targetWorkspace?.id ?? undefined;
-
-      // Determine whether target workspace differs from current workspace
-      let currentWorkspace = null;
-      if (wsReg && currentCwd && typeof wsReg.resolveByPath === "function") {
-        currentWorkspace = await wsReg.resolveByPath(currentCwd);
-      }
 
       let isCrossWorkspace = false;
       if (targetWorkspace && currentWorkspace && targetWorkspace.id && currentWorkspace.id) {

@@ -277,3 +277,125 @@ test("isContinueExecutionIntent and isStandaloneExecutionConfirm handle positive
     assert.equal(isStandaloneExecutionConfirm(s), false, `expected false for: ${String(s)}`);
   }
 });
+
+test("isSubagentSession isolates DSH v0.4.0 side/rewind/user sessions and respects delegationDepth/isOwnedBy", () => {
+  const ownedPairs = new Set(["owned-child->root-1"]);
+  const agentsMap = new Map([
+    ["root-1", { id: "root-1" }]
+  ]);
+  const ctx = {
+    get(name) {
+      if (name === "agents") {
+        return {
+          get: (id) => agentsMap.get(id),
+          isOwnedBy: (agentId, parentAgent) => ownedPairs.has(`${agentId}->${parentAgent?.id}`)
+        };
+      }
+      return undefined;
+    }
+  };
+
+  // Non-subagent origins with parentSession must return false
+  assert.equal(isSubagentSession(ctx, { id: "side-1", header: { origin: "side", parentSession: "root-1" } }), false);
+  assert.equal(isSubagentSession(ctx, { id: "rewind-1", header: { origin: "rewind", parentSession: "root-1" } }), false);
+  assert.equal(isSubagentSession(ctx, { id: "user-1", header: { origin: "user", parentSession: "root-1" } }), false);
+
+  // Bare parentSession without origin, delegationDepth, or ownership must return false
+  assert.equal(isSubagentSession(ctx, { id: "bare-1", header: { parentSession: "root-1" } }), false);
+
+  // Missing origin with positive integer delegationDepth returns true
+  assert.equal(isSubagentSession(ctx, { id: "depth-1", header: { delegationDepth: 1, parentSession: "root-1" } }), true);
+  assert.equal(isSubagentSession(ctx, { id: "depth-0", header: { delegationDepth: 0, parentSession: "root-1" } }), false);
+  assert.equal(isSubagentSession(ctx, { id: "depth-neg", header: { delegationDepth: -1, parentSession: "root-1" } }), false);
+  assert.equal(isSubagentSession(ctx, { id: "depth-nan", header: { delegationDepth: Number.NaN, parentSession: "root-1" } }), false);
+
+  // Missing origin with agentsSvc.isOwnedBy === true returns true
+  assert.equal(
+    isSubagentSession(ctx, { id: "owned-child", header: { parentSession: "root-1" } }, { id: "owned-child" }),
+    true
+  );
+  // Explicit origin: "side" still overrides ownership check unless subagent/delegationDepth
+  assert.equal(
+    isSubagentSession(ctx, { id: "owned-child", header: { origin: "side", parentSession: "root-1" } }, { id: "owned-child" }),
+    false
+  );
+  // Explicit delegationDepth > 0 still wins even if origin is non-subagent
+  assert.equal(
+    isSubagentSession(ctx, { id: "depth-side", header: { origin: "side", delegationDepth: 2, parentSession: "root-1" } }),
+    true
+  );
+  // Agent-only session hydration fallback
+  assert.equal(
+    isSubagentSession(ctx, undefined, { id: "sub-via-agent", session: { id: "sub-via-agent", header: { origin: "subagent" } } }),
+    true
+  );
+});
+
+test("resolveRootSessionId stops at side/rewind/user boundaries and hydrates lightweight session stubs", () => {
+  const userRoot = { id: "user-root", header: { origin: "user" } };
+  const rewindSess = { id: "rewind-1", header: { origin: "rewind", parentSession: "user-root" } };
+  const sideSess = { id: "side-1", header: { origin: "side", parentSession: "user-root" } };
+  const subUnderRewind1 = { id: "sub-1", header: { origin: "subagent", parentSession: "rewind-1" } };
+  const subUnderRewind2 = { id: "sub-2", header: { origin: "subagent", parentSession: "sub-1" } };
+  const subUnderSide = { id: "sub-side", header: { origin: "subagent", parentSession: "side-1" } };
+
+  const sessionsMap = new Map([
+    ["user-root", userRoot],
+    ["rewind-1", rewindSess],
+    ["side-1", sideSess],
+    ["sub-1", subUnderRewind1],
+    ["sub-2", subUnderRewind2],
+    ["sub-side", subUnderSide]
+  ]);
+  const ctx = {
+    get: (name) => (name === "sessions" ? { get: (id) => sessionsMap.get(id) } : undefined)
+  };
+
+  assert.equal(resolveRootSessionId(ctx, rewindSess), "rewind-1");
+  assert.equal(resolveRootSessionId(ctx, sideSess), "side-1");
+  assert.equal(resolveRootSessionId(ctx, subUnderRewind1), "rewind-1");
+  assert.equal(resolveRootSessionId(ctx, subUnderRewind2), "rewind-1");
+  assert.equal(resolveRootSessionId(ctx, subUnderSide), "side-1");
+
+  // Lightweight stub without header is hydrated via sessionsSvc.get
+  assert.equal(resolveRootSessionId(ctx, { id: "rewind-1" }), "rewind-1");
+  assert.equal(resolveRootSessionId(ctx, { id: "sub-2" }), "rewind-1");
+
+  // Throwing sessionsSvc.get falls back to agentsSvc.get instead of truncating chain
+  const partialThrowCtx = {
+    get: (name) => {
+      if (name === "sessions") {
+        return {
+          get() {
+            throw new Error("sessions boom");
+          }
+        };
+      }
+      if (name === "agents") {
+        return {
+          get: (id) => {
+            const s = sessionsMap.get(id);
+            return s ? { id, session: s } : undefined;
+          }
+        };
+      }
+      return undefined;
+    }
+  };
+  assert.equal(resolveRootSessionId(partialThrowCtx, subUnderRewind2), "rewind-1");
+  assert.equal(resolveRootSessionId(partialThrowCtx, { id: "sub-2" }), "rewind-1");
+
+  // Throwing sessionsSvc.get without agents fallback degrades gracefully without throwing
+  const throwingCtx = {
+    get: (name) =>
+      name === "sessions"
+        ? {
+            get() {
+              throw new Error("boom");
+            }
+          }
+        : undefined
+  };
+  assert.equal(resolveRootSessionId(throwingCtx, subUnderRewind1), "rewind-1");
+  assert.equal(resolveRootSessionId(throwingCtx, { id: "stub-only" }), "stub-only");
+});

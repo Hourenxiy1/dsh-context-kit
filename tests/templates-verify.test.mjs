@@ -459,3 +459,76 @@ test("parseVerifyArgs and listTgzEntries parse flags and tar entries accurately"
   assert.equal(REQUIRED_TAR_ENTRIES.includes("package/src/client/index.js"), true);
   assert.equal(REQUIRED_TAR_ENTRIES.includes("package/src/shared/go-intent.js"), true);
 });
+
+test("package.json declares v1.3.0 and DSH v0.2/v0.3/v0.4 compatible ranges excluding v0.5.0+", () => {
+  const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.version, "1.3.0");
+
+  const expectedRange = ">=0.2.0-rc.2 <0.5.0-0 || ^0.2.2-rc.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1";
+  assert.equal(pkg.engines?.dsh, expectedRange);
+  assert.equal(pkg.peerDependencies?.["@deepseek-ai/dsh-agent"], expectedRange);
+  assert.equal(pkg.peerDependencies?.["@deepseek-ai/dsh-llm"], expectedRange);
+  assert.equal(pkg.peerDependencies?.["@deepseek-ai/dsh-tools"], expectedRange);
+  assert.equal(pkg.peerDependencies?.["@deepseek-ai/schemastery"], ">=3.18.0 <4");
+
+  // Lightweight semver check matching DSH compatibility-preflight (includePrerelease) semantics
+  const parseSemver = (v) => {
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(v);
+    assert.ok(m, `invalid semver: ${v}`);
+    return {
+      maj: Number(m[1]),
+      min: Number(m[2]),
+      pat: Number(m[3]),
+      pre: m[4] ? m[4].split(".") : []
+    };
+  };
+  const cmp = (a, b) => {
+    for (const k of ["maj", "min", "pat"]) {
+      if (a[k] !== b[k]) return a[k] - b[k];
+    }
+    if (a.pre.length === 0 && b.pre.length === 0) return 0;
+    if (a.pre.length === 0) return 1;
+    if (b.pre.length === 0) return -1;
+    const len = Math.max(a.pre.length, b.pre.length);
+    for (let i = 0; i < len; i++) {
+      if (a.pre[i] === undefined) return -1;
+      if (b.pre[i] === undefined) return 1;
+      const ai = /^\d+$/.test(a.pre[i]) ? Number(a.pre[i]) : a.pre[i];
+      const bi = /^\d+$/.test(b.pre[i]) ? Number(b.pre[i]) : b.pre[i];
+      if (ai === bi) continue;
+      if (typeof ai === "number" && typeof bi === "number") return ai - bi;
+      if (typeof ai === "number") return -1;
+      if (typeof bi === "number") return 1;
+      return ai < bi ? -1 : 1;
+    }
+    return 0;
+  };
+  const satisfies = (verStr, rangeStr) => {
+    const v = parseSemver(verStr);
+    return rangeStr.split("||").some((orPart) =>
+      orPart
+        .trim()
+        .split(/\s+/)
+        .every((tok) => {
+          if (tok.startsWith(">=")) return cmp(v, parseSemver(tok.slice(2))) >= 0;
+          if (tok.startsWith("<")) return cmp(v, parseSemver(tok.slice(1))) < 0;
+          if (tok.startsWith("^")) {
+            const base = parseSemver(tok.slice(1));
+            const upper =
+              base.maj > 0
+                ? { maj: base.maj + 1, min: 0, pat: 0, pre: ["0"] }
+                : { maj: 0, min: base.min + 1, pat: 0, pre: ["0"] };
+            return cmp(v, base) >= 0 && cmp(v, upper) < 0;
+          }
+          return cmp(v, parseSemver(tok)) === 0;
+        })
+    );
+  };
+
+  for (const okVer of ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-alpha.1", "0.3.0-rc.2", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0", "0.4.9"]) {
+    assert.equal(satisfies(okVer, expectedRange), true, `expected ${okVer} to satisfy ${expectedRange}`);
+  }
+  for (const badVer of ["0.1.9", "0.2.0-rc.1", "0.5.0-alpha.1", "0.5.0", "1.0.0"]) {
+    assert.equal(satisfies(badVer, expectedRange), false, `expected ${badVer} NOT to satisfy ${expectedRange}`);
+  }
+});

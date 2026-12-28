@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-kit",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Context monitoring, safe handoff & cross-workspace dispatch, and pre-write go-guard plugin bundle for DeepSeek Harness (DSH).",
   "license": "MIT",
   "author": "Hourenxiy1",
@@ -33,12 +33,12 @@
   ],
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1"
+    "dsh": ">=0.2.0-rc.2 <0.5.0-0 || ^0.2.2-rc.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-agent": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
-    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.3.0 || ^0.2.2-rc.1",
+    "@deepseek-ai/dsh-agent": ">=0.2.0-rc.2 <0.5.0-0 || ^0.2.2-rc.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.2 <0.5.0-0 || ^0.2.2-rc.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.5.0-0 || ^0.2.2-rc.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1",
     "@deepseek-ai/schemastery": ">=3.18.0 <4",
     "react": ">=18"
   },

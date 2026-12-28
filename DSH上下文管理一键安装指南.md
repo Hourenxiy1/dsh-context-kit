@@ -3,11 +3,11 @@
 > **给你的话（30 秒看懂）**
 >
 > 这份文档会帮你的 Windows 版 **DeepSeek Harness（DSH）** 自动装上「上下文管家」插件套装，让它拥有三个实用能力：
-> 1. **快聊满了早提醒 + 执行期双封顶防爆刹车（v1.2.0 新增）**：按「窗口比例 × 绝对上限」双封顶提前预警（兼容 128k / 200k / 1M 大窗），长任务跑重时会在安全检查点自动提醒停手防压缩，同时修正了闲置等待提示避免误报缓存转冷，并支持子代理防爆与残血交棒；
-> 2. **一键热切接力**：把当前进展浓缩成简洁交接单，自动开好并置顶一个新窗口接着干；支持按你的指令选择「热切开工（切过去直接执行）」或「先热切（只读待命）」，同区热切自动跳过去，新窗口顶部栏自带「上一窗口」按钮可随时回看，发起过热切或派单的窗口顶部栏也会自动出现「下一窗口」一键直达/下拉切换菜单；
+> 1. **快聊满了早提醒 + 执行期双封顶防爆刹车（v1.3.0 适配 DSH v0.4.0）**：按「窗口比例 × 绝对上限」双封顶提前预警（兼容 128k / 200k / 1M 大窗），长任务跑重时会在安全检查点自动提醒停手防压缩，同时修正了闲置等待提示避免误报缓存转冷，并精准区分 `side` / `rewind` 非子代理会话；
+> 2. **一键热切接力**：把当前进展浓缩成简洁交接单，自动开好并置顶一个新窗口接着干；支持按你的指令选择「热切开工（切过去直接执行）」或「先热切（只读待命）」，兼容 DSH v0.4.0 多目录工作区与同目录多工作区隔离，同区热切自动跳过去，新窗口顶部栏自带「上一窗口」按钮可随时回看，发起过热切或派单的窗口顶部栏也会自动出现「下一窗口」一键直达/下拉切换菜单；
 > 3. **动手前先问你确认**：修改重要文档或表格前先留备份、先用大白话讲清楚方案，等你回复「开工」再落盘。
 >
-> **从 v1.1.0 升级的朋友**：直接把这份新版指南拖进 DSH 对话框，说一句 **「按这份指南帮我升级到 v1.2.0」** 即可平滑覆盖升级；旧配置与旧会话状态自动兼容并提前备份，重启一次 DSH 立即生效。
+> **从 v1.1.0 / v1.2.0 升级的朋友**：直接把这份新版指南拖进 DSH 对话框，说一句 **「按这份指南帮我升级到 v1.3.0」** 即可平滑覆盖升级；旧配置与旧会话状态自动兼容并提前备份，重启一次 DSH 立即生效。**提醒**：如果你准备首次升级并启动 **DSH 0.4.0**，请先备份 `%USERPROFILE%\.dsh\storages\workspace.json` 与 `schedule.json`（下方第 2 步脚本已自动包含）。
 >
 > **怎么用**：你不需要懂任何代码，也不用提前装 Git、Node.js 或 Python。直接把这份 `.md` 文件拖进 DSH 对话框，对它说一句：**「按这份指南帮我自动安装」**，最后按提示重启一次 DSH 就完成了。安装前会自动备份旧配置，随时可回滚还原。
 
@@ -59,9 +59,9 @@ Write-Host "DshCmd  : $DshCmd"
 
 ---
 
-### 第 2 步：先备份原有 `package.json` 与 `AGENTS.md`
+### 第 2 步：先备份原有配置与核心存储文件（`package.json`、`AGENTS.md`、`workspace.json`、`schedule.json`）
 
-严禁在未备份的情况下直接改写现有配置文件：
+严禁在未备份的情况下直接改写现有配置文件；首次升级并启动 DSH 0.4.0 前，请务必同时留存工作区与定时任务存储备份：
 
 ```powershell
 $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -78,6 +78,14 @@ if (Test-Path $GlobalAgentsPath) {
   Copy-Item -Path $GlobalAgentsPath -Destination "$GlobalAgentsPath.bak.$Stamp" -Force
   Write-Host "已备份 AGENTS.md -> $GlobalAgentsPath.bak.$Stamp"
 }
+
+foreach ($StorageFile in @("workspace.json", "schedule.json")) {
+  $StoragePath = Join-Path $DshHome "storages\$StorageFile"
+  if (Test-Path $StoragePath) {
+    Copy-Item -Path $StoragePath -Destination "$StoragePath.bak.$Stamp" -Force
+    Write-Host "已备份 $StorageFile -> $StoragePath.bak.$Stamp"
+  }
+}
 ```
 
 ---
@@ -89,13 +97,13 @@ if (Test-Path $GlobalAgentsPath) {
 #### 通道 A：在线下载 GitHub Release `.tgz`
 
 - Release 下载地址：
-  `https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.2.0/dsh-context-kit-1.2.0.tgz`
-- 预期 SHA-256 校验值：`319733396a246f834642a755c73cae9f009e183a5fa69ba8573269a6594ac90c`
+  `https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.3.0/dsh-context-kit-1.3.0.tgz`
+- 预期 SHA-256 校验值：`d928e78c5cdbb1a5aeee9b5824467d09046e40b7c6f94ed18abed77435ca36a2`
 
 ```powershell
-$ReleaseUrl = "https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.2.0/dsh-context-kit-1.2.0.tgz"
-$ExpectedSha256 = "319733396a246f834642a755c73cae9f009e183a5fa69ba8573269a6594ac90c"
-$TgzPath = Join-Path $TarballDir "dsh-context-kit-1.2.0.tgz"
+$ReleaseUrl = "https://github.com/Hourenxiy1/dsh-context-kit/releases/download/v1.3.0/dsh-context-kit-1.3.0.tgz"
+$ExpectedSha256 = "d928e78c5cdbb1a5aeee9b5824467d09046e40b7c6f94ed18abed77435ca36a2"
+$TgzPath = Join-Path $TarballDir "dsh-context-kit-1.3.0.tgz"
 
 try {
   Invoke-WebRequest -Uri $ReleaseUrl -OutFile $TgzPath -TimeoutSec 60 -UseBasicParsing
@@ -112,8 +120,8 @@ try {
 
 #### 通道 B：离线本地 `.tgz` 传包直装（应对 GitHub 访问超时）
 
-1. 如果通道 A 超时或失败，用大白话请用户把电脑上下载好的 `dsh-context-kit-1.2.0.tgz` 文件直接拖进当前对话框（或告诉存放路径）；
-2. 拿到用户的本地 `.tgz` 路径后，将其复制保存到持久化目录 `$TgzPath`（`$DshHome\plugins\tarballs\dsh-context-kit-1.2.0.tgz`，避免日后清理临时目录导致依赖失效），跳过网络下载，继续执行第 4 步。
+1. 如果通道 A 超时或失败，用大白话请用户把电脑上下载好的 `dsh-context-kit-1.3.0.tgz` 文件直接拖进当前对话框（或告诉存放路径）；
+2. 拿到用户的本地 `.tgz` 路径后，将其复制保存到持久化目录 `$TgzPath`（`$DshHome\plugins\tarballs\dsh-context-kit-1.3.0.tgz`，避免日后清理临时目录导致依赖失效），跳过网络下载，继续执行第 4 步。
 
 ---
 
@@ -140,8 +148,8 @@ try {
 ```
 
 2. 补齐配套插件依赖与官方内建 bundle：
-   - 先检查 `$PkgJsonPath` 的 `dependencies` 中是否已有 `dsh-live-compact`；若尚未安装，在 `$ProfileDir` 内补装一次：
-     `& $NodeExe $PnpmCjs add dsh-live-compact@1.1.4`（或 `& $DshCmd plugin --profile $ProfileName add dsh-live-compact@1.1.4`）。
+   - 先检查 `$PkgJsonPath` 的 `dependencies` 中是否已有 `dsh-live-compact`；若尚未安装，或升级至 DSH 0.4.0 时仍为旧版本（低于 `1.3.5`），在 `$ProfileDir` 内安装/升级一次：
+     `& $NodeExe $PnpmCjs add dsh-live-compact@1.3.5`（或 `& $DshCmd plugin --profile $ProfileName add dsh-live-compact@1.3.5`）。
    - 以下 3 个 `@deepseek-ai/dsh-experimental-*` 属于 DSH 应用内置官方 bundle，**只需写入下方 `dsh.profile.bundles` 列表即可自动生效，切勿用 pnpm 从外网安装**：
      - `@deepseek-ai/dsh-experimental-session-search`
      - `@deepseek-ai/dsh-experimental-session-titles-bundle`
@@ -197,6 +205,8 @@ if ($LASTEXITCODE -ne 0) { throw "更新 package.json 失败" }
 ```
 
 > 注意：如原本启用了旧版 `dsh-compaction-notifier`，上述脚本已自动将其从 `dsh.profile.bundles` 中移除；若 `dependencies` 中仍残留旧条目，可补跑一次 `& $NodeExe $PnpmCjs remove dsh-compaction-notifier` 彻底清理。
+>
+> 温馨提示：如果你本机 `profiles\desktop\cordis.patch.yml` 中此前配置过旧版 `ui-sidebar-documentpreview` 的 `newFilePreview` 项，升级至 DSH 0.4.0 后可一并删除（未配置过则忽略）。
 
 ---
 
@@ -265,4 +275,4 @@ if (Test-Path $AgentsBak) {
 Remove-Item -Path (Join-Path $DshHome "skills\handoff") -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
-恢复配置文件后，在 `$ProfileDir` 重新执行一次安装同步（`pnpm install`）并重启 DSH 即可彻底还原。
+恢复配置文件后，在 `$ProfileDir` 重新执行一次安装同步（`pnpm install`）并重启 DSH 即可彻底还原。第 2 步备份的 `workspace.json` 与 `schedule.json` 仅在降级回退旧版 DSH 时才需要恢复。

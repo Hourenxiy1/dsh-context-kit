@@ -50,22 +50,34 @@ export function safeSessionFileKey(sessionId) {
  * @returns {boolean}
  */
 export function isSubagentSession(ctx, session, agent) {
-  const header = session?.header;
+  const resolvedSession = session ?? agent?.session;
+  const header = resolvedSession?.header;
   if (!header && !agent) return false;
-  if (header?.origin === "subagent") return true;
-  const parentId = header?.parentSession;
-  if (typeof parentId === "string" && parentId.length > 0) return true;
+  const origin = typeof header?.origin === "string" ? header.origin.trim() : "";
+  if (origin === "subagent") return true;
+  if (Number.isInteger(header?.delegationDepth) && header.delegationDepth > 0) return true;
+  if (origin.length > 0) return false;
 
-  const agentsSvc = getOptionalService(ctx, "agents");
-  if (agentsSvc && typeof agentsSvc.isOwnedBy === "function" && agent?.id && typeof parentId === "string") {
-    const parentAgent = agentsSvc.get?.(parentId);
-    if (parentAgent && agentsSvc.isOwnedBy(agent.id, parentAgent)) return true;
+  const parentId = header?.parentSession;
+  const agentId = agent?.id ?? resolvedSession?.id;
+  if (typeof parentId === "string" && parentId.length > 0 && agentId) {
+    try {
+      const agentsSvc = getOptionalService(ctx, "agents");
+      if (agentsSvc && typeof agentsSvc.isOwnedBy === "function") {
+        const parentAgent = agentsSvc.get?.(parentId);
+        if (parentAgent && agentsSvc.isOwnedBy(agentId, parentAgent)) return true;
+      }
+    } catch {
+      return false;
+    }
   }
   return false;
 }
 
 /**
  * Walk parentSession chain up to MAX_PARENT_HOPS with cycle detection to resolve root session ID.
+ * Stops at non-subagent origins (such as "side", "rewind", or "user") so subagents under them stop there.
+ * Note: when `origin` is absent, legacy bare `parentSession` chains continue walking for backward compatibility.
  * @param {any} ctx
  * @param {any} session
  * @param {any} [agent]
@@ -80,17 +92,43 @@ export function resolveRootSessionId(ctx, session, agent) {
   const sessionsSvc = getOptionalService(ctx, "sessions");
   const agentsSvc = getOptionalService(ctx, "agents");
 
+  const lookupSession = (id) => {
+    try {
+      const fromSessions = sessionsSvc?.get?.(id);
+      if (fromSessions) return fromSessions;
+    } catch {
+      // Fall through to agentsSvc.get lookup.
+    }
+    try {
+      return agentsSvc?.get?.(id)?.session ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (!curSession?.header) {
+    curSession = lookupSession(curId) ?? curSession;
+  }
+
   for (let hop = 0; hop < MAX_PARENT_HOPS; hop++) {
-    const parentId = curSession?.header?.parentSession;
+    const curHeader = curSession?.header;
+    const curOrigin = typeof curHeader?.origin === "string" ? curHeader.origin.trim() : "";
+    const curDepth = curHeader?.delegationDepth;
+    if (
+      curOrigin.length > 0 &&
+      curOrigin !== "subagent" &&
+      !(Number.isInteger(curDepth) && curDepth > 0)
+    ) {
+      break;
+    }
+
+    const parentId = curHeader?.parentSession;
     if (typeof parentId !== "string" || parentId.length === 0) break;
     if (visited.has(parentId)) break;
     visited.add(parentId);
     curId = parentId;
 
-    const nextSession =
-      sessionsSvc?.get?.(parentId) ??
-      agentsSvc?.get?.(parentId)?.session ??
-      null;
+    const nextSession = lookupSession(parentId);
     if (!nextSession) break;
     curSession = nextSession;
   }
